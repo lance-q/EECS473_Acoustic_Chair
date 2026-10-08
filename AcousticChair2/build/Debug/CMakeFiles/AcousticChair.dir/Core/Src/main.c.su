@@ -1,4 +1,10 @@
-M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:64:5:main	8	static
-M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:122:6:SystemClock_Config	96	static
-M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:173:13:MX_GPIO_Init	40	static
-M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:213:6:Error_Handler	4	static,ignoring_inline_asm
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:71:5:main	8	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:134:6:SystemClock_Config	96	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:185:13:MX_I2C1_Init	8	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:233:13:MX_TIM6_Init	24	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:269:13:MX_DMA_Init	16	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:287:13:MX_GPIO_Init	40	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:332:6:HAL_TIM_PeriodElapsedCallback	16	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:337:6:HAL_I2C_MasterTxCpltCallback	16	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:342:6:HAL_I2C_ErrorCallback	16	static
+M:/UMich/Courses/Junior/EECS473/project/EECS473_Acoustic_Chair/AcousticChair2/Core/Src/main.c:353:6:Error_Handler	4	static,ignoring_inline_asm

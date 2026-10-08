@@ -1,0 +1,132 @@
+#include "mcp4728.h"
+
+#define MCP4728_I2C_TIMEOUT_MS 10U
+
+static void MCP4728_PulseLdac(const MCP4728_HandleTypeDef *dac)
+{
+  HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_SET);
+}
+
+static void MCP4728_EncodeFastWrite(uint8_t *buffer, uint16_t value)
+{
+  buffer[0] = (uint8_t)((value >> 8) & 0x0FU);
+  buffer[1] = (uint8_t)(value & 0xFFU);
+}
+
+HAL_StatusTypeDef MCP4728_Init(MCP4728_HandleTypeDef *dac,
+                               I2C_HandleTypeDef *hi2c,
+                               uint8_t address,
+                               GPIO_TypeDef *ldac_port,
+                               uint16_t ldac_pin)
+{
+  uint8_t zero_all_channels[8] = {0};
+  HAL_StatusTypeDef status;
+
+  if ((dac == NULL) || (hi2c == NULL) || (ldac_port == NULL) ||
+      (address > 0x7FU))
+  {
+    return HAL_ERROR;
+  }
+
+  dac->hi2c = hi2c;
+  dac->ldac_port = ldac_port;
+  dac->ldac_pin = ldac_pin;
+  dac->address = address;
+  dac->tx_busy = false;
+  dac->error_count = 0U;
+
+  HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_SET);
+
+  status = HAL_I2C_IsDeviceReady(dac->hi2c,
+                                 (uint16_t)(dac->address << 1),
+                                 3U,
+                                 MCP4728_I2C_TIMEOUT_MS);
+  if (status != HAL_OK)
+  {
+    return status;
+  }
+
+  /* Fast-write zero to A-D so the unused fourth output is also safe. */
+  status = HAL_I2C_Master_Transmit(dac->hi2c,
+                                   (uint16_t)(dac->address << 1),
+                                   zero_all_channels,
+                                   sizeof(zero_all_channels),
+                                   MCP4728_I2C_TIMEOUT_MS);
+  if (status == HAL_OK)
+  {
+    MCP4728_PulseLdac(dac);
+  }
+
+  return status;
+}
+
+HAL_StatusTypeDef MCP4728_WriteABC_DMA(MCP4728_HandleTypeDef *dac,
+                                       uint16_t value_a,
+                                       uint16_t value_b,
+                                       uint16_t value_c)
+{
+  HAL_StatusTypeDef status;
+
+  if ((dac == NULL) || (dac->hi2c == NULL) ||
+      (value_a > MCP4728_MAX_CODE) ||
+      (value_b > MCP4728_MAX_CODE) ||
+      (value_c > MCP4728_MAX_CODE))
+  {
+    return HAL_ERROR;
+  }
+
+  if (dac->tx_busy)
+  {
+    return HAL_BUSY;
+  }
+
+  MCP4728_EncodeFastWrite(&dac->tx_buffer[0], value_a);
+  MCP4728_EncodeFastWrite(&dac->tx_buffer[2], value_b);
+  MCP4728_EncodeFastWrite(&dac->tx_buffer[4], value_c);
+
+  HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_SET);
+  dac->tx_busy = true;
+
+  status = HAL_I2C_Master_Transmit_DMA(dac->hi2c,
+                                       (uint16_t)(dac->address << 1),
+                                       dac->tx_buffer,
+                                       sizeof(dac->tx_buffer));
+  if (status != HAL_OK)
+  {
+    dac->tx_busy = false;
+    dac->error_count++;
+  }
+
+  return status;
+}
+
+bool MCP4728_IsBusy(const MCP4728_HandleTypeDef *dac)
+{
+  return (dac != NULL) && dac->tx_busy;
+}
+
+void MCP4728_TxCompleteCallback(MCP4728_HandleTypeDef *dac,
+                                I2C_HandleTypeDef *hi2c)
+{
+  if ((dac == NULL) || (hi2c != dac->hi2c))
+  {
+    return;
+  }
+
+  MCP4728_PulseLdac(dac);
+  dac->tx_busy = false;
+}
+
+void MCP4728_ErrorCallback(MCP4728_HandleTypeDef *dac,
+                           I2C_HandleTypeDef *hi2c)
+{
+  if ((dac == NULL) || (hi2c != dac->hi2c))
+  {
+    return;
+  }
+
+  HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_SET);
+  dac->tx_busy = false;
+  dac->error_count++;
+}
