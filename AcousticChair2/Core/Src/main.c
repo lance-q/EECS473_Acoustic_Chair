@@ -90,13 +90,21 @@ int main(void)
 
   /* USER CODE END 2 */
 
-  /* Initialize leds */
-  BSP_LED_Init(LED_GREEN);
-
   /* USER CODE BEGIN BSP */
+  // air_pressure_sensor test code
+  if (!air_pressure_sensor.init()) {
+      Error_Handler();
+  }
 
-  /* -- Sample board code to switch on leds ---- */
-  BSP_LED_On(LED_GREEN);
+  // Ensure all air bladders are vented to atmosphere.
+
+  for (int i = 0; i < NUM_AIR_PRESSURE_SENSORS; i++) {
+      if (!air_pressure_sensor.zero(i)) {
+          Error_Handler();
+      }
+  }
+
+  float pressure[NUM_AIR_PRESSURE_SENSORS];
 
   /* USER CODE END BSP */
 
@@ -104,9 +112,13 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    if (air_pressure_sensor.read_all(pressure)) {
+          // pressure[0]: Bladder 0 pressure (kPa)
+          // pressure[1]: Bladder 1 pressure (kPa)
+          // pressure[2]: Bladder 2 pressure (kPa)
+    }
 
-    /* -- Sample board code to toggle leds ---- */
-    BSP_LED_Toggle(LED_GREEN);
+    HAL_Delay(100);
 
     /* USER CODE END WHILE */
 
