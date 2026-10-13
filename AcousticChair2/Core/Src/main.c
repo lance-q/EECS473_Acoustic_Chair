@@ -31,6 +31,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define TRANSDUCER_DEMO_FREQUENCY_HZ 500U
+#define TRANSDUCER_DEMO_DURATION_MS  1000U
 
 /* USER CODE END PD */
 
@@ -46,6 +48,25 @@ DMA_HandleTypeDef hdma_i2c1_tx;
 TIM_HandleTypeDef htim6;
 
 /* USER CODE BEGIN PV */
+static const TransducerPlayConfig transducer_demo[TRANSDUCER_CHANNEL_COUNT] =
+{
+  {
+    .frequency_hz = 20U,
+    .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
+    .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
+  },
+  {
+    .frequency_hz = 100U,
+    .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
+    .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
+  },
+  {
+    .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
+    .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
+    .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
+  }
+};
+static TransducerChannel transducer_demo_channel = TRANSDUCER_CHANNEL_A;
 
 /* USER CODE END PV */
 
@@ -56,11 +77,22 @@ static void MX_DMA_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_I2C1_Init(void);
 /* USER CODE BEGIN PFP */
+static HAL_StatusTypeDef TransducerDemo_PlayCurrentChannel(void);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static HAL_StatusTypeDef TransducerDemo_PlayCurrentChannel(void)
+{
+  const TransducerPlayConfig *config =
+      &transducer_demo[transducer_demo_channel];
+
+  return TransducerArray_PlayWithAmplitude(transducer_demo_channel,
+                                            config->frequency_hz,
+                                            config->duration_ms,
+                                            config->amplitude);
+}
 
 /* USER CODE END 0 */
 
@@ -104,6 +136,11 @@ int main(void)
   {
     Error_Handler();
   }
+
+  if (TransducerDemo_PlayCurrentChannel() != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -123,6 +160,17 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    if (!TransducerArray_IsPlaying(transducer_demo_channel))
+    {
+      transducer_demo_channel = (TransducerChannel)(
+          ((uint32_t)transducer_demo_channel + 1U) %
+          TRANSDUCER_CHANNEL_COUNT);
+
+      if (TransducerDemo_PlayCurrentChannel() != HAL_OK)
+      {
+        Error_Handler();
+      }
+    }
   }
   /* USER CODE END 3 */
 }

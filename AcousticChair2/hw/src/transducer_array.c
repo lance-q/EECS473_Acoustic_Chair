@@ -14,6 +14,7 @@ typedef struct
   uint32_t phase_increment;
   uint32_t samples_remaining;
   uint16_t amplitude;
+  bool continuous;
   bool active;
 } TransducerChannelState;
 
@@ -41,7 +42,6 @@ static bool TransducerArray_ConfigIsValid(const TransducerPlayConfig *config)
   return (config != NULL) &&
          (config->frequency_hz > 0U) &&
          (config->frequency_hz <= TRANSDUCER_MAX_FREQUENCY_HZ) &&
-         (config->duration_ms > 0U) &&
          (config->amplitude <= TRANSDUCER_MAX_AMPLITUDE_CODE);
 }
 
@@ -92,6 +92,8 @@ static void TransducerArray_LoadChannel(TransducerChannel channel,
   channels[channel].samples_remaining =
       TransducerArray_DurationToSamples(config->duration_ms);
   channels[channel].amplitude = config->amplitude;
+  channels[channel].continuous =
+      (config->duration_ms == TRANSDUCER_DURATION_CONTINUOUS);
   channels[channel].active = true;
 }
 
@@ -139,6 +141,7 @@ HAL_StatusTypeDef TransducerArray_Init(I2C_HandleTypeDef *hi2c,
     channels[channel].phase_increment = 0U;
     channels[channel].samples_remaining = 0U;
     channels[channel].amplitude = 0U;
+    channels[channel].continuous = false;
     channels[channel].active = false;
   }
 
@@ -252,6 +255,7 @@ void TransducerArray_Stop(TransducerChannel channel)
   __disable_irq();
   channels[channel].active = false;
   channels[channel].samples_remaining = 0U;
+  channels[channel].continuous = false;
   if (interrupt_state == 0U)
   {
     __enable_irq();
@@ -274,6 +278,7 @@ void TransducerArray_StopAll(void)
   {
     channels[channel].active = false;
     channels[channel].samples_remaining = 0U;
+    channels[channel].continuous = false;
   }
   if (interrupt_state == 0U)
   {
@@ -316,18 +321,25 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
       samples[channel] = TransducerArray_GetSample(&channels[channel]);
       channels[channel].phase += channels[channel].phase_increment;
 
-      if (channels[channel].samples_remaining > 0U)
+      if (channels[channel].continuous)
       {
-        channels[channel].samples_remaining--;
-      }
-
-      if (channels[channel].samples_remaining == 0U)
-      {
-        channels[channel].active = false;
+        any_active = true;
       }
       else
       {
-        any_active = true;
+        if (channels[channel].samples_remaining > 0U)
+        {
+          channels[channel].samples_remaining--;
+        }
+
+        if (channels[channel].samples_remaining == 0U)
+        {
+          channels[channel].active = false;
+        }
+        else
+        {
+          any_active = true;
+        }
       }
     }
   }
