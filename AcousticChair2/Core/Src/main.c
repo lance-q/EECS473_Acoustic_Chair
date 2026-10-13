@@ -21,7 +21,9 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "air_sensor.h"
+#include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -40,6 +42,7 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 
@@ -48,13 +51,17 @@
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
+int __io_putchar(int ch) {
+    HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
+    return ch;
+}
 /* USER CODE END 0 */
 
 /**
@@ -86,25 +93,22 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
+  AirSensor_Init();
+  printf("Bladder Inflation Control System Initialized\r\n");
 
+  // Start with valve open to inflate immediately if below target
+  bool is_inflating = true; 
+  Solenoid_Open();
   /* USER CODE END 2 */
+
+  /* Initialize leds */
+  //BSP_LED_Init(LED_GREEN);
 
   /* USER CODE BEGIN BSP */
   // air_pressure_sensor test code
-  if (!air_pressure_sensor.init()) {
-      Error_Handler();
-  }
 
-  // Ensure all air bladders are vented to atmosphere.
-
-  for (int i = 0; i < NUM_AIR_PRESSURE_SENSORS; i++) {
-      if (!air_pressure_sensor.zero(i)) {
-          Error_Handler();
-      }
-  }
-
-  float pressure[NUM_AIR_PRESSURE_SENSORS];
 
   /* USER CODE END BSP */
 
@@ -112,10 +116,33 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    if (air_pressure_sensor.read_all(pressure)) {
-          // pressure[0]: Bladder 0 pressure (kPa)
-          // pressure[1]: Bladder 1 pressure (kPa)
-          // pressure[2]: Bladder 2 pressure (kPa)
+    AirSensorData_t sensor_data;
+
+    if (AirSensor_Process(&sensor_data)) {
+        float current_kpa = sensor_data.gauge_pressure_kpa;
+        int32_t p_val = (int32_t)(current_kpa * 100.0f);
+
+        // Hysteresis Control Logic
+        if (is_inflating && (current_kpa >= TARGET_PRESSURE_KPA)) {
+            Solenoid_Close();
+            is_inflating = false;
+            printf("[VALVE CLOSED] Reached target: %ld.%02ld kPa\r\n", p_val / 100, p_val % 100);
+        } 
+        else if (!is_inflating && (current_kpa <= REINFLATE_PRESSURE_KPA)) {
+            Solenoid_Open();
+            is_inflating = true;
+            printf("[VALVE OPEN] Pressure dropped to: %ld.%02ld kPa. Inflating...\r\n", p_val / 100, p_val % 100);
+        }
+
+        // Telemetry Logging
+        printf("Pressure: %ld.%02ld kPa | Valve: %s\r\n", 
+               p_val / 100, 
+               p_val % 100, 
+               is_inflating ? "OPEN (Inflating)" : "CLOSED");
+    } else {
+        printf("Sensor read timeout! Closing valve for safety...\r\n");
+        Solenoid_Close();
+        is_inflating = false;
     }
 
     HAL_Delay(100);
@@ -178,6 +205,41 @@ void SystemClock_Config(void)
 }
 
 /**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart2.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -193,21 +255,28 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
 
-  /*Configure GPIO pin : VCP_TX_Pin */
-  GPIO_InitStruct.Pin = VCP_TX_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  GPIO_InitStruct.Alternate = GPIO_AF7_USART2;
-  HAL_GPIO_Init(VCP_TX_GPIO_Port, &GPIO_InitStruct);
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, HX710_CLK_Pin|VALVE_CTRL_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin : VCP_RX_Pin */
-  GPIO_InitStruct.Pin = VCP_RX_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+  /*Configure GPIO pin : HX710_DATA_Pin */
+  GPIO_InitStruct.Pin = HX710_DATA_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(HX710_DATA_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : HX710_CLK_Pin */
+  GPIO_InitStruct.Pin = HX710_CLK_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  GPIO_InitStruct.Alternate = GPIO_AF3_USART2;
-  HAL_GPIO_Init(VCP_RX_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(HX710_CLK_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : VALVE_CTRL_Pin */
+  GPIO_InitStruct.Pin = VALVE_CTRL_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(VALVE_CTRL_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
