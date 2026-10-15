@@ -64,6 +64,11 @@ static const TransducerPlayConfig transducer_demo[TRANSDUCER_CHANNEL_COUNT] =
     .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
     .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
     .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
+  },
+  {
+    .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
+    .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
+    .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
   }
 };
 static TransducerChannel transducer_demo_channel = TRANSDUCER_CHANNEL_A;
