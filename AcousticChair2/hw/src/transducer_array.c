@@ -2,7 +2,7 @@
 
 #include "mcp4728.h"
 
-#define TRANSDUCER_CHANNEL_MASK_ALL 0x07U
+#define TRANSDUCER_CHANNEL_MASK_ALL 0x0FU
 #define SINE_TABLE_BITS             6U
 #define SINE_TABLE_SIZE             (1U << SINE_TABLE_BITS)
 #define PHASE_INDEX_SHIFT           (32U - SINE_TABLE_BITS)
@@ -298,7 +298,7 @@ bool TransducerArray_IsPlaying(TransducerChannel channel)
 
 void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
 {
-  uint16_t samples[TRANSDUCER_CHANNEL_COUNT] = {0U, 0U, 0U};
+  uint16_t samples[TRANSDUCER_CHANNEL_COUNT] = {0U, 0U, 0U, 0U};
   bool any_active = false;
   uint32_t channel;
   HAL_StatusTypeDef status;
@@ -350,9 +350,10 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
     samples[0] = 0U;
     samples[1] = 0U;
     samples[2] = 0U;
+    samples[3] = 0U;
   }
 
-  status = MCP4728_WriteABC_DMA(&dac, samples[0], samples[1], samples[2]);
+  status = MCP4728_WriteABC_DMA(&dac, samples[0], samples[1], samples[2], samples[3]);
   if (status == HAL_OK)
   {
     stop_timer_after_transfer = !any_active;

@@ -31,7 +31,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define TRANSDUCER_DEMO_FREQUENCY_HZ 500U
+#define TRANSDUCER_DEMO_FREQUENCY_HZ 80U
 #define TRANSDUCER_DEMO_DURATION_MS  1000U
 
 /* USER CODE END PD */
@@ -51,12 +51,12 @@ TIM_HandleTypeDef htim6;
 static const TransducerPlayConfig transducer_demo[TRANSDUCER_CHANNEL_COUNT] =
 {
   {
-    .frequency_hz = 20U,
+    .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
     .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
     .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
   },
   {
-    .frequency_hz = 100U,
+    .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
     .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
     .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
   },
@@ -142,10 +142,12 @@ int main(void)
     Error_Handler();
   }
 
-  if (TransducerDemo_PlayCurrentChannel() != HAL_OK)
-  {
-    Error_Handler();
-  }
+  // if (TransducerDemo_PlayCurrentChannel() != HAL_OK)
+  // {
+  //   Error_Handler();
+  // }
+  TransducerArray_PlayTogether(transducer_demo, 0x0F);
+
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -165,17 +167,17 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    if (!TransducerArray_IsPlaying(transducer_demo_channel))
-    {
-      transducer_demo_channel = (TransducerChannel)(
-          ((uint32_t)transducer_demo_channel + 1U) %
-          TRANSDUCER_CHANNEL_COUNT);
+    // if (!TransducerArray_IsPlaying(transducer_demo_channel))
+    // {
+    //   transducer_demo_channel = (TransducerChannel)(
+    //       ((uint32_t)transducer_demo_channel + 1U) %
+    //       TRANSDUCER_CHANNEL_COUNT);
 
-      if (TransducerDemo_PlayCurrentChannel() != HAL_OK)
-      {
-        Error_Handler();
-      }
-    }
+    //   if (TransducerDemo_PlayCurrentChannel() != HAL_OK)
+    //   {
+    //     Error_Handler();
+    //   }
+    // }
   }
   /* USER CODE END 3 */
 }

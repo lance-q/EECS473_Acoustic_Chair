@@ -32,7 +32,8 @@ HAL_StatusTypeDef MCP4728_Init(MCP4728_HandleTypeDef *dac,
 HAL_StatusTypeDef MCP4728_WriteABC_DMA(MCP4728_HandleTypeDef *dac,
                                        uint16_t value_a,
                                        uint16_t value_b,
-                                       uint16_t value_c);
+                                       uint16_t value_c,
+                                       uint16_t value_d);
 
 bool MCP4728_IsBusy(const MCP4728_HandleTypeDef *dac);
 

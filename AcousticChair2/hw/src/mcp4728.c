@@ -64,14 +64,16 @@ HAL_StatusTypeDef MCP4728_Init(MCP4728_HandleTypeDef *dac,
 HAL_StatusTypeDef MCP4728_WriteABC_DMA(MCP4728_HandleTypeDef *dac,
                                        uint16_t value_a,
                                        uint16_t value_b,
-                                       uint16_t value_c)
+                                       uint16_t value_c,
+                                       uint16_t value_d)
 {
   HAL_StatusTypeDef status;
 
   if ((dac == NULL) || (dac->hi2c == NULL) ||
       (value_a > MCP4728_MAX_CODE) ||
       (value_b > MCP4728_MAX_CODE) ||
-      (value_c > MCP4728_MAX_CODE))
+      (value_c > MCP4728_MAX_CODE) ||
+      (value_d > MCP4728_MAX_CODE))
   {
     return HAL_ERROR;
   }
@@ -84,6 +86,7 @@ HAL_StatusTypeDef MCP4728_WriteABC_DMA(MCP4728_HandleTypeDef *dac,
   MCP4728_EncodeFastWrite(&dac->tx_buffer[0], value_a);
   MCP4728_EncodeFastWrite(&dac->tx_buffer[2], value_b);
   MCP4728_EncodeFastWrite(&dac->tx_buffer[4], value_c);
+  MCP4728_EncodeFastWrite(&dac->tx_buffer[6], value_d);
 
   HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_SET);
   dac->tx_busy = true;
