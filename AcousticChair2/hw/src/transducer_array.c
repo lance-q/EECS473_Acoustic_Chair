@@ -14,10 +14,15 @@ typedef struct
   uint32_t phase_increment;
   uint32_t samples_remaining;
   uint16_t amplitude;
+  uint16_t ramp_start_amplitude;
+  uint16_t ramp_end_amplitude;
+  uint32_t ramp_intervals;
+  uint32_t ramp_elapsed;
   bool continuous;
   bool active;
 } TransducerChannelState;
 
+/* One full sine-wave cycle stored as signed Q15 samples. */
 static const int16_t sine_table[SINE_TABLE_SIZE] =
 {
        0,   3212,   6393,   9512,  12539,  15446,  18204,  20787,
@@ -37,6 +42,7 @@ static bool initialized;
 static volatile bool stop_timer_after_transfer;
 static volatile uint32_t underrun_count;
 
+/* Check that frequency and amplitude are within the supported range. */
 static bool TransducerArray_ConfigIsValid(const TransducerPlayConfig *config)
 {
   return (config != NULL) &&
@@ -45,10 +51,10 @@ static bool TransducerArray_ConfigIsValid(const TransducerPlayConfig *config)
          (config->amplitude <= TRANSDUCER_MAX_AMPLITUDE_CODE);
 }
 
+/* Convert a duration in milliseconds to a rounded-up sample count. */
 static uint32_t TransducerArray_DurationToSamples(uint32_t duration_ms)
 {
-  uint64_t samples = ((uint64_t)duration_ms * TRANSDUCER_SAMPLE_RATE_HZ + 999U) /
-                     1000U;
+  uint64_t samples = ((uint64_t)duration_ms * TRANSDUCER_SAMPLE_RATE_HZ + 999U) / 1000U;
 
   if (samples > UINT32_MAX)
   {
@@ -58,12 +64,13 @@ static uint32_t TransducerArray_DurationToSamples(uint32_t duration_ms)
   return (uint32_t)samples;
 }
 
+/* Convert frequency to the per-sample increment for the 32-bit DDS phase. */
 static uint32_t TransducerArray_FrequencyToPhaseIncrement(uint32_t frequency_hz)
 {
-  return (uint32_t)(((uint64_t)frequency_hz << 32) /
-                    TRANSDUCER_SAMPLE_RATE_HZ);
+  return (uint32_t)(((uint64_t)frequency_hz << 32) / TRANSDUCER_SAMPLE_RATE_HZ);
 }
 
+/* Calculate the current channel sample and clamp it to the DAC range. */
 static uint16_t TransducerArray_GetSample(
     const volatile TransducerChannelState *channel)
 {
@@ -71,53 +78,47 @@ static uint16_t TransducerArray_GetSample(
   int32_t scaled = ((int32_t)sine_table[index] * channel->amplitude) / 32767;
   int32_t sample = DAC_MID_SCALE + scaled;
 
-  if (sample < 0)
-  {
+  if (sample < 0){
     sample = 0;
   }
-  else if (sample > (int32_t)MCP4728_MAX_CODE)
-  {
+  else if (sample > (int32_t)MCP4728_MAX_CODE){
     sample = MCP4728_MAX_CODE;
   }
 
   return (uint16_t)sample;
 }
 
+/* Reset and configure one channel from a new playback request. */
 static void TransducerArray_LoadChannel(TransducerChannel channel,
                                         const TransducerPlayConfig *config)
 {
   channels[channel].phase = 0U;
-  channels[channel].phase_increment =
-      TransducerArray_FrequencyToPhaseIncrement(config->frequency_hz);
-  channels[channel].samples_remaining =
-      TransducerArray_DurationToSamples(config->duration_ms);
+  channels[channel].phase_increment = TransducerArray_FrequencyToPhaseIncrement(config->frequency_hz);
+  channels[channel].samples_remaining = TransducerArray_DurationToSamples(config->duration_ms);
   channels[channel].amplitude = config->amplitude;
-  channels[channel].continuous =
-      (config->duration_ms == TRANSDUCER_DURATION_CONTINUOUS);
+  channels[channel].ramp_intervals = 0U;
+  channels[channel].ramp_elapsed = 0U;
+  channels[channel].continuous = (config->duration_ms == TRANSDUCER_DURATION_CONTINUOUS);
   channels[channel].active = true;
 }
 
+/* Return true if at least one transducer channel is still active. */
 static bool TransducerArray_AnyChannelActive(void)
 {
   uint32_t channel;
 
   for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
   {
-    if (channels[channel].active)
-    {
-      return true;
-    }
+    if (channels[channel].active) return true;
   }
-
   return false;
 }
 
+/* Start periodic sample interrupts unless the timer is already running. */
 static HAL_StatusTypeDef TransducerArray_StartTimer(void)
 {
-  if (waveform_timer->State == HAL_TIM_STATE_BUSY)
-  {
-    return HAL_OK;
-  }
+  if (waveform_timer->State == HAL_TIM_STATE_BUSY) return HAL_OK;
+
 
   return HAL_TIM_Base_Start_IT(waveform_timer);
 }
@@ -141,6 +142,10 @@ HAL_StatusTypeDef TransducerArray_Init(I2C_HandleTypeDef *hi2c,
     channels[channel].phase_increment = 0U;
     channels[channel].samples_remaining = 0U;
     channels[channel].amplitude = 0U;
+    channels[channel].ramp_start_amplitude = 0U;
+    channels[channel].ramp_end_amplitude = 0U;
+    channels[channel].ramp_intervals = 0U;
+    channels[channel].ramp_elapsed = 0U;
     channels[channel].continuous = false;
     channels[channel].active = false;
   }
@@ -191,6 +196,42 @@ HAL_StatusTypeDef TransducerArray_PlayWithAmplitude(TransducerChannel channel,
   interrupt_state = __get_PRIMASK();
   __disable_irq();
   TransducerArray_LoadChannel(channel, &config);
+  stop_timer_after_transfer = false;
+  if (interrupt_state == 0U)
+  {
+    __enable_irq();
+  }
+
+  return TransducerArray_StartTimer();
+}
+
+HAL_StatusTypeDef TransducerArray_PlayAmplitudeRamp(TransducerChannel channel,
+                                                    uint32_t frequency_hz,
+                                                    uint32_t duration_ms,
+                                                    uint16_t start_amplitude,
+                                                    uint16_t end_amplitude)
+{
+  TransducerPlayConfig config =
+  {
+    .frequency_hz = frequency_hz,
+    .duration_ms = duration_ms,
+    .amplitude = start_amplitude
+  };
+  uint32_t interrupt_state;
+
+  if (!initialized || ((uint32_t)channel >= TRANSDUCER_CHANNEL_COUNT) ||
+      !TransducerArray_ConfigIsValid(&config) || (duration_ms == 0U) ||
+      (end_amplitude > TRANSDUCER_MAX_AMPLITUDE_CODE))
+  {
+    return HAL_ERROR;
+  }
+
+  interrupt_state = __get_PRIMASK();
+  __disable_irq();
+  TransducerArray_LoadChannel(channel, &config);
+  channels[channel].ramp_start_amplitude = start_amplitude;
+  channels[channel].ramp_end_amplitude = end_amplitude;
+  channels[channel].ramp_intervals = channels[channel].samples_remaining - 1U;
   stop_timer_after_transfer = false;
   if (interrupt_state == 0U)
   {
@@ -318,8 +359,20 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
   {
     if (channels[channel].active)
     {
+      if (channels[channel].ramp_intervals != 0U)
+      {
+        int32_t delta = (int32_t)channels[channel].ramp_end_amplitude -
+                        (int32_t)channels[channel].ramp_start_amplitude;
+        channels[channel].amplitude = (uint16_t)(
+            (int32_t)channels[channel].ramp_start_amplitude +
+            ((int64_t)delta * channels[channel].ramp_elapsed) /
+                channels[channel].ramp_intervals);
+        channels[channel].ramp_elapsed++;
+      }
       samples[channel] = TransducerArray_GetSample(&channels[channel]);
       channels[channel].phase += channels[channel].phase_increment;
+      /* Send the final sample before the following callback sends zero. */
+      any_active = true;
 
       if (channels[channel].continuous)
       {

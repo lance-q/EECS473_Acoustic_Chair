@@ -18,7 +18,7 @@ typedef struct
   GPIO_TypeDef *ldac_port;
   uint16_t ldac_pin;
   uint8_t address;
-  uint8_t tx_buffer[6];
+  uint8_t tx_buffer[8];
   volatile bool tx_busy;
   volatile uint32_t error_count;
 } MCP4728_HandleTypeDef;

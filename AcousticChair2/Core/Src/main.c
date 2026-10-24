@@ -31,8 +31,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define TRANSDUCER_DEMO_FREQUENCY_HZ 80U
-#define TRANSDUCER_DEMO_DURATION_MS  1000U
+#define TRANSDUCER_DEMO_FREQUENCY_HZ 50U
+#define TRANSDUCER_DEMO_DURATION_MS  5000U
 
 /* USER CODE END PD */
 
@@ -48,30 +48,10 @@ DMA_HandleTypeDef hdma_i2c1_tx;
 TIM_HandleTypeDef htim6;
 
 /* USER CODE BEGIN PV */
-static const TransducerPlayConfig transducer_demo[TRANSDUCER_CHANNEL_COUNT] =
-{
-  {
-    .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
-    .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
-    .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
-  },
-  {
-    .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
-    .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
-    .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
-  },
-  {
-    .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
-    .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
-    .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
-  },
-  {
-    .frequency_hz = TRANSDUCER_DEMO_FREQUENCY_HZ,
-    .duration_ms = TRANSDUCER_DEMO_DURATION_MS,
-    .amplitude = TRANSDUCER_DEFAULT_AMPLITUDE
-  }
-};
-static TransducerChannel transducer_demo_channel = TRANSDUCER_CHANNEL_A;
+static bool channel_a_rising = true;
+static bool channel_b_rising = false;
+static bool channel_c_rising = true;
+static bool channel_d_rising = false;
 
 /* USER CODE END PV */
 
@@ -82,22 +62,12 @@ static void MX_DMA_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_I2C1_Init(void);
 /* USER CODE BEGIN PFP */
-static HAL_StatusTypeDef TransducerDemo_PlayCurrentChannel(void);
+
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static HAL_StatusTypeDef TransducerDemo_PlayCurrentChannel(void)
-{
-  const TransducerPlayConfig *config =
-      &transducer_demo[transducer_demo_channel];
-
-  return TransducerArray_PlayWithAmplitude(transducer_demo_channel,
-                                            config->frequency_hz,
-                                            config->duration_ms,
-                                            config->amplitude);
-}
 
 /* USER CODE END 0 */
 
@@ -142,12 +112,41 @@ int main(void)
     Error_Handler();
   }
 
-  // if (TransducerDemo_PlayCurrentChannel() != HAL_OK)
+  // /* Channel A */
+  // if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_A,
+  //                                         TRANSDUCER_DEMO_FREQUENCY_HZ,
+  //                                         TRANSDUCER_DEMO_DURATION_MS,
+  //                                         0U, TRANSDUCER_DEFAULT_AMPLITUDE) != HAL_OK)
   // {
   //   Error_Handler();
   // }
-  TransducerArray_PlayTogether(transducer_demo, 0x0F);
 
+  // /* Channel B */
+  // if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_B,
+  //                                         TRANSDUCER_DEMO_FREQUENCY_HZ,
+  //                                         TRANSDUCER_DEMO_DURATION_MS,
+  //                                         TRANSDUCER_DEFAULT_AMPLITUDE, 0U) != HAL_OK)
+  // {
+  //   Error_Handler();
+  // }
+
+  // /* Channel D */
+  // if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_D,
+  //                                         TRANSDUCER_DEMO_FREQUENCY_HZ,
+  //                                         TRANSDUCER_DEMO_DURATION_MS,
+  //                                         TRANSDUCER_DEFAULT_AMPLITUDE, 0U) != HAL_OK)
+  // {
+  //   Error_Handler();
+  // }
+
+  // /* Channel C */
+  // if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_C,
+  //                                         TRANSDUCER_DEMO_FREQUENCY_HZ,
+  //                                         TRANSDUCER_DEMO_DURATION_MS,
+  //                                         0U, TRANSDUCER_DEFAULT_AMPLITUDE) != HAL_OK)
+  // {
+  //   Error_Handler();
+  // }
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -167,17 +166,73 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    // if (!TransducerArray_IsPlaying(transducer_demo_channel))
-    // {
-    //   transducer_demo_channel = (TransducerChannel)(
-    //       ((uint32_t)transducer_demo_channel + 1U) %
-    //       TRANSDUCER_CHANNEL_COUNT);
+    /* Channel A : alternate forward and return ramps. */
+    if (!TransducerArray_IsPlaying(TRANSDUCER_CHANNEL_A))
+    {
+      if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_A,
+                                          TRANSDUCER_DEMO_FREQUENCY_HZ,
+                                          TRANSDUCER_DEMO_DURATION_MS,
+                                          channel_a_rising ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
+                                          channel_a_rising ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
+      {
+        Error_Handler();
+      }
+      else
+      {
+        channel_a_rising = !channel_a_rising;
+      }
+    }
 
-    //   if (TransducerDemo_PlayCurrentChannel() != HAL_OK)
-    //   {
-    //     Error_Handler();
-    //   }
-    // }
+    /* Channel B : alternate forward and return ramps. */
+    if (!TransducerArray_IsPlaying(TRANSDUCER_CHANNEL_B))
+    {
+      if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_B,
+                                          TRANSDUCER_DEMO_FREQUENCY_HZ,
+                                          TRANSDUCER_DEMO_DURATION_MS,
+                                          channel_b_rising ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
+                                          channel_b_rising ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
+      {
+        Error_Handler();
+      }
+      else
+      {
+        channel_b_rising = !channel_b_rising;
+      }
+    }
+
+    /* Channel C : alternate forward and return ramps. */
+    if (!TransducerArray_IsPlaying(TRANSDUCER_CHANNEL_C))
+    {
+      if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_C,
+                                          TRANSDUCER_DEMO_FREQUENCY_HZ,
+                                          TRANSDUCER_DEMO_DURATION_MS,
+                                          channel_c_rising ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
+                                          channel_c_rising ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
+      {
+        Error_Handler();
+      }
+      else
+      {
+        channel_c_rising = !channel_c_rising;
+      }
+    }
+
+    /* Channel D : alternate forward and return ramps. */
+    if (!TransducerArray_IsPlaying(TRANSDUCER_CHANNEL_D))
+    {
+      if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_D,
+                                          TRANSDUCER_DEMO_FREQUENCY_HZ,
+                                          TRANSDUCER_DEMO_DURATION_MS,
+                                          channel_d_rising ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
+                                          channel_d_rising ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
+      {
+        Error_Handler();
+      }
+      else
+      {
+        channel_d_rising = !channel_d_rising;
+      }
+    }
   }
   /* USER CODE END 3 */
 }
@@ -431,3 +486,6 @@ void assert_failed(uint8_t *file, uint32_t line)
   /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
+
+
+
