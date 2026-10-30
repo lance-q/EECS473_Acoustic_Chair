@@ -22,6 +22,7 @@
 #include "stm32l4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "laptop_serial.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -256,6 +257,18 @@ void TIM6_DAC_IRQHandler(void)
   /* USER CODE END TIM6_DAC_IRQn 1 */
 }
 
-/* USER CODE BEGIN 1 */
+/**
+ * @brief Forward the USART2 interrupt to the laptop receive queue handler.
+ *
+ * @par Arguments
+ * None.
+ * @return None (void).
+ * @note Called by the MCU interrupt vector; command execution is deferred to main.
+ */
+void USART2_IRQHandler(void)
+{
+  LaptopSerial_IRQHandler();
+}
+
 
 /* USER CODE END 1 */

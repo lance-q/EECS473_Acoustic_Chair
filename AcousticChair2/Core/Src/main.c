@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "transducer_array.h"
+#include "laptop_serial.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,8 +32,6 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define TRANSDUCER_DEMO_FREQUENCY_HZ 50U
-#define TRANSDUCER_DEMO_DURATION_MS  5000U
 
 /* USER CODE END PD */
 
@@ -48,11 +47,6 @@ DMA_HandleTypeDef hdma_i2c1_tx;
 TIM_HandleTypeDef htim6;
 
 /* USER CODE BEGIN PV */
-static bool channel_a_rising = true;
-static bool channel_b_rising = false;
-static bool channel_c_rising = true;
-static bool channel_d_rising = false;
-
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -112,41 +106,8 @@ int main(void)
     Error_Handler();
   }
 
-  // /* Channel A */
-  // if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_A,
-  //                                         TRANSDUCER_DEMO_FREQUENCY_HZ,
-  //                                         TRANSDUCER_DEMO_DURATION_MS,
-  //                                         0U, TRANSDUCER_DEFAULT_AMPLITUDE) != HAL_OK)
-  // {
-  //   Error_Handler();
-  // }
-
-  // /* Channel B */
-  // if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_B,
-  //                                         TRANSDUCER_DEMO_FREQUENCY_HZ,
-  //                                         TRANSDUCER_DEMO_DURATION_MS,
-  //                                         TRANSDUCER_DEFAULT_AMPLITUDE, 0U) != HAL_OK)
-  // {
-  //   Error_Handler();
-  // }
-
-  // /* Channel D */
-  // if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_D,
-  //                                         TRANSDUCER_DEMO_FREQUENCY_HZ,
-  //                                         TRANSDUCER_DEMO_DURATION_MS,
-  //                                         TRANSDUCER_DEFAULT_AMPLITUDE, 0U) != HAL_OK)
-  // {
-  //   Error_Handler();
-  // }
-
-  // /* Channel C */
-  // if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_C,
-  //                                         TRANSDUCER_DEMO_FREQUENCY_HZ,
-  //                                         TRANSDUCER_DEMO_DURATION_MS,
-  //                                         0U, TRANSDUCER_DEFAULT_AMPLITUDE) != HAL_OK)
-  // {
-  //   Error_Handler();
-  // }
+  /* No playback starts here: every output remains OFF until a command arrives. */
+  LaptopSerial_Init();
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -166,73 +127,9 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* Channel A : alternate forward and return ramps. */
-    if (!TransducerArray_IsPlaying(TRANSDUCER_CHANNEL_A))
-    {
-      if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_A,
-                                          TRANSDUCER_DEMO_FREQUENCY_HZ,
-                                          TRANSDUCER_DEMO_DURATION_MS,
-                                          channel_a_rising ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
-                                          channel_a_rising ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
-      {
-        Error_Handler();
-      }
-      else
-      {
-        channel_a_rising = !channel_a_rising;
-      }
-    }
-
-    /* Channel B : alternate forward and return ramps. */
-    if (!TransducerArray_IsPlaying(TRANSDUCER_CHANNEL_B))
-    {
-      if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_B,
-                                          TRANSDUCER_DEMO_FREQUENCY_HZ,
-                                          TRANSDUCER_DEMO_DURATION_MS,
-                                          channel_b_rising ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
-                                          channel_b_rising ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
-      {
-        Error_Handler();
-      }
-      else
-      {
-        channel_b_rising = !channel_b_rising;
-      }
-    }
-
-    /* Channel C : alternate forward and return ramps. */
-    if (!TransducerArray_IsPlaying(TRANSDUCER_CHANNEL_C))
-    {
-      if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_C,
-                                          TRANSDUCER_DEMO_FREQUENCY_HZ,
-                                          TRANSDUCER_DEMO_DURATION_MS,
-                                          channel_c_rising ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
-                                          channel_c_rising ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
-      {
-        Error_Handler();
-      }
-      else
-      {
-        channel_c_rising = !channel_c_rising;
-      }
-    }
-
-    /* Channel D : alternate forward and return ramps. */
-    if (!TransducerArray_IsPlaying(TRANSDUCER_CHANNEL_D))
-    {
-      if (TransducerArray_PlayAmplitudeRamp(TRANSDUCER_CHANNEL_D,
-                                          TRANSDUCER_DEMO_FREQUENCY_HZ,
-                                          TRANSDUCER_DEMO_DURATION_MS,
-                                          channel_d_rising ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
-                                          channel_d_rising ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
-      {
-        Error_Handler();
-      }
-      else
-      {
-        channel_d_rising = !channel_d_rising;
-      }
-    }
+    /* Collect laptop commands and dispatch them outside interrupt context.
+     * Waveform generation continues independently in the timer/DMA callbacks. */
+    LaptopSerial_Poll();
   }
   /* USER CODE END 3 */
 }
@@ -355,7 +252,7 @@ static void MX_TIM6_Init(void)
   htim6.Instance = TIM6;
   htim6.Init.Prescaler = 31;
   htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim6.Init.Period = 249;
+  htim6.Init.Period = TRANSDUCER_SAMPLE_PERIOD_TICKS - 1U;
   htim6.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
   if (HAL_TIM_Base_Init(&htim6) != HAL_OK)
   {
@@ -437,18 +334,40 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
-/* USER CODE BEGIN 4 */
-
+/**
+ * @brief Forward timer sample ticks to the transducer waveform generator.
+ *
+ * @param htim Peripheral handle supplied by HAL; unrelated peripherals are ignored by the
+ *   array.
+ * @return None (void).
+ * @note Invoked by HAL in interrupt context; application code normally does not call this directly.
+ */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   TransducerArray_TimerCallback(htim);
 }
 
+/**
+ * @brief Forward I2C DMA completion to the transducer array scheduler.
+ *
+ * @param hi2c Peripheral handle supplied by HAL; unrelated peripherals are ignored by the
+ *   array.
+ * @return None (void).
+ * @note Invoked by HAL in interrupt context; application code normally does not call this directly.
+ */
 void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef *hi2c)
 {
   TransducerArray_I2CTxCompleteCallback(hi2c);
 }
 
+/**
+ * @brief Forward I2C transfer errors to transducer recovery handling.
+ *
+ * @param hi2c Peripheral handle supplied by HAL; unrelated peripherals are ignored by the
+ *   array.
+ * @return None (void).
+ * @note Invoked by HAL in interrupt context; application code normally does not call this directly.
+ */
 void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
 {
   TransducerArray_I2CErrorCallback(hi2c);
