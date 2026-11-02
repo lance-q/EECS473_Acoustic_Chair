@@ -1,7 +1,39 @@
-"""Proposed wire protocol; firmware support must be implemented separately."""
+"""Newline-delimited ASCII protocol shared with the STM32 command handler."""
 
 from dataclasses import dataclass
 import math
+
+MAX_TRANSDUCERS = 32
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    transducer_count: int
+    sample_rate_hz: int
+    max_frequency_hz: int
+    max_amplitude_code: int
+
+
+def parse_device_info(line: str) -> DeviceInfo:
+    fields = line.split(",")
+    if len(fields) != 5 or fields[0] != "INFO":
+        raise ValueError("Expected INFO with 5 fields")
+    info = DeviceInfo(*(int(value) for value in fields[1:]))
+    if not (1 <= info.transducer_count <= MAX_TRANSDUCERS
+            and 1 <= info.max_frequency_hz <= info.sample_rate_hz // 2
+            and 1 <= info.max_amplitude_code <= 2047):
+        raise ValueError("Invalid device capabilities")
+    return info
+
+
+def parse_device_state(line: str) -> tuple[int, int]:
+    fields = line.split(",")
+    if len(fields) != 3 or fields[0] != "STATE":
+        raise ValueError("Expected STATE with 3 fields")
+    count, mask = (int(value) for value in fields[1:])
+    if not 1 <= count <= MAX_TRANSDUCERS or not 0 <= mask < (1 << count):
+        raise ValueError("Invalid device state")
+    return count, mask
 
 
 @dataclass(frozen=True)
@@ -60,19 +92,20 @@ class LineDecoder:
 
 
 def set_zone(zone: int, frequency: int, amplitude: int) -> str:
-    if zone not in range(1, 5) or frequency <= 0 or not 0 <= amplitude <= 100:
+    if not 1 <= zone <= MAX_TRANSDUCERS or frequency <= 0 or not 0 <= amplitude <= 100:
         raise ValueError("Invalid zone settings")
     return f"SET_ZONE,{zone},{frequency},{amplitude}"
 
 
 def zone_command(action: str, zone: int) -> str:
-    if action not in ("START", "STOP") or zone not in range(1, 5):
+    if action not in ("START", "STOP") or not 1 <= zone <= MAX_TRANSDUCERS:
         raise ValueError("Invalid zone command")
     return f"{action},{zone}"
 
 
 def start_all(zones: list[int]) -> str:
-    # Proposed extension: atomically start ONLY the listed enabled zones.
-    if not zones or any(z not in range(1, 5) for z in zones):
+    # Firmware atomically starts ONLY the listed enabled outputs.
+    if (not zones or len(set(zones)) != len(zones)
+            or any(not 1 <= z <= MAX_TRANSDUCERS for z in zones)):
         raise ValueError("Select at least one zone")
     return "START_ALL," + ",".join(map(str, zones))

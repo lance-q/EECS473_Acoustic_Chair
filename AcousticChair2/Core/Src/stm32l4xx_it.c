@@ -22,6 +22,7 @@
 #include "stm32l4xx_it.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "laptop_serial.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -257,5 +258,17 @@ void TIM6_DAC_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+
+/**
+ * @brief Queue laptop serial input; command execution is deferred to main.
+ * @par Arguments
+ * None.
+ * @return None (void).
+ */
+void USART2_IRQHandler(void)
+{
+  LaptopSerial_IRQHandler();
+}
+
 
 /* USER CODE END 1 */

@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QComboBox, QPushButton, QCheckBox, QLabel, QFileDialog, QMessageBox,
     QScrollArea, QSizePolicy,
 )
-from .protocol import start_all
+from .protocol import parse_device_info, parse_device_state, start_all
 from .recording import Recorder
 from .sensor_plot import SensorPanel
 from .serial_comm import SerialWorker, available_ports
@@ -21,6 +21,10 @@ class MainWindow(QMainWindow):
         self.resize(1100, 780)
         self.worker = None
         self.online = False
+        self.device_info = None
+        self.command_error = ""
+        self.frequency_min = frequency_min
+        self.frequency_max = frequency_max
         self.closing = False
         self.recorder = Recorder()
         self.exported_count = 0
@@ -69,15 +73,11 @@ class MainWindow(QMainWindow):
         controls_layout = QVBoxLayout(self.controls)
         controls_layout.setContentsMargins(6, 6, 6, 6)
         controls_layout.setSpacing(4)
-        zone_grid = QGridLayout()
-        zone_grid.setVerticalSpacing(4)
+        self.zone_grid = QGridLayout()
+        self.zone_grid.setVerticalSpacing(4)
         self.zones = []
-        for index in range(4):
-            panel = ZonePanel(index + 1, frequency_min, frequency_max)
-            panel.commands.connect(self.send_commands)
-            self.zones.append(panel)
-            zone_grid.addWidget(panel, index // 2, index % 2)
-        controls_layout.addLayout(zone_grid)
+        self.configure_zones(4, frequency_min, frequency_max)
+        controls_layout.addLayout(self.zone_grid)
         buttons = QHBoxLayout()
         self.start_all_button = QPushButton("Start all enabled zones")
         self.start_all_button.clicked.connect(self.start_zones)
@@ -88,7 +88,7 @@ class MainWindow(QMainWindow):
         for button in (self.start_all_button, self.stop_all_button, self.status_button):
             buttons.addWidget(button)
         controls_layout.addLayout(buttons)
-        self.command_status = QLabel("Hardware states require firmware acknowledgements.")
+        self.command_status = QLabel("Connect to read the device's transducer count and limits.")
         self.command_status.setWordWrap(True)
         controls_layout.addWidget(self.command_status)
         layout.addWidget(self.controls)
@@ -102,6 +102,71 @@ class MainWindow(QMainWindow):
         self.record_timer.setInterval(500)
         self.record_timer.timeout.connect(self.update_record_status)
         self.record_timer.start()
+        self.handshake_timer = QTimer(self)
+        self.handshake_timer.setSingleShot(True)
+        self.handshake_timer.setInterval(3000)
+        self.handshake_timer.timeout.connect(self.handshake_timeout)
+
+    def configure_zones(self, count, minimum, maximum):
+        if count != len(self.zones):
+            for panel in self.zones:
+                panel.cancel_pending_settings()
+                self.zone_grid.removeWidget(panel)
+                panel.deleteLater()
+            self.zones = []
+            for index in range(count):
+                panel = ZonePanel(index + 1, minimum, maximum)
+                panel.commands.connect(self.send_commands)
+                self.zones.append(panel)
+                self.zone_grid.addWidget(panel, index // 2, index % 2)
+        else:
+            for panel in self.zones:
+                # Range changes may clamp the current value; do not send commands
+                # just because the device reported different limits.
+                panel.frequency.blockSignals(True)
+                panel.frequency_slider.blockSignals(True)
+                panel.frequency.setRange(minimum, maximum)
+                panel.frequency_slider.setRange(minimum, maximum)
+                panel.frequency_slider.setValue(panel.frequency.value())
+                panel.frequency.blockSignals(False)
+                panel.frequency_slider.blockSignals(False)
+
+    def handshake_timeout(self):
+        if self.online and self.device_info is None and not self.simulation.isChecked():
+            self.command_status.setText("No firmware INFO reply. Flash the linked firmware and check the serial port.")
+
+    def device_message(self, line):
+        if not self.online:
+            return
+        if line.startswith("INFO,"):
+            try:
+                info = parse_device_info(line)
+            except ValueError:
+                self.command_status.setText("Ignored malformed device capabilities.")
+                return
+            self.device_info = info
+            maximum = min(self.frequency_max, info.max_frequency_hz)
+            self.configure_zones(info.transducer_count, min(self.frequency_min, maximum), maximum)
+            self.handshake_timer.stop()
+            self.command_status.setText(f"Ready · {info.transducer_count} transducers · up to {maximum} Hz")
+            self.update_controls()
+        elif line.startswith("STATE,"):
+            try:
+                count, mask = parse_device_state(line)
+                if self.device_info is None or count != len(self.zones):
+                    raise ValueError("State does not match device capabilities")
+            except ValueError:
+                self.command_status.setText("Ignored malformed or unexpected device state.")
+                return
+            for index, zone in enumerate(self.zones):
+                zone.set_running(bool(mask & (1 << index)), confirmed=True)
+            summary = f"Device reports {mask.bit_count()} of {count} transducers running."
+            self.command_status.setText(f"{self.command_error} · {summary}" if self.command_error else summary)
+        elif line.startswith("ERR"):
+            self.command_error = f"Device rejected command: {line}"
+            self.command_status.setText(self.command_error)
+        elif line != "OK":
+            self.command_status.setText(line)
 
     def refresh_ports(self):
         previous = self.selected_port()
@@ -128,7 +193,8 @@ class MainWindow(QMainWindow):
         for widget in (self.ports, self.refresh_button, self.simulation):
             widget.setEnabled(not busy)
         self.connect_button.setText("Disconnect" if busy else "Connect")
-        self.controls.setEnabled(self.online)
+        self.controls.setEnabled(self.online and
+                                 (self.simulation.isChecked() or self.device_info is not None))
         self.record_button.setEnabled(self.online or self.recorder.active)
 
     def toggle_connection(self):
@@ -136,7 +202,10 @@ class MainWindow(QMainWindow):
             self.disconnect()
             return
         self.sensors.reset()
+        self.device_info = None
+        self.command_error = ""
         if self.simulation.isChecked():
+            self.configure_zones(4, self.frequency_min, self.frequency_max)
             self.online = True
             self.connection_status.setText("SIMULATION · synthetic sensor data; no hardware connected")
             self.simulator.start()
@@ -150,7 +219,7 @@ class MainWindow(QMainWindow):
             self.worker.sample.connect(self.receive)
             self.worker.connected.connect(self.serial_connected)
             self.worker.problem.connect(self.connection_status.setText)
-            self.worker.message.connect(self.command_status.setText)
+            self.worker.message.connect(self.device_message)
             self.worker.finished.connect(self.serial_finished)
             self.worker.start()
         self.update_controls()
@@ -161,16 +230,19 @@ class MainWindow(QMainWindow):
             self.connection_status.setText(f"Connected · {self.worker.port} · 115200 baud")
             self.update_controls()
             # Reconnection never restarts actuators automatically.
-            self.send_commands(["STOP_ALL", "GET_STATUS"])
+            self.handshake_timer.start()
+            self.send_commands(["STOP_ALL", "INFO", "GET_STATUS"])
 
     def disconnect(self):
+        self.handshake_timer.stop()
         self.simulator.stop()
         self.online = False
+        self.device_info = None
         self.recorder.active = False
         self.record_button.setText("Start recording")
         self.sensors.reset()
         for zone in self.zones:
-            zone.debounce.stop()
+            zone.cancel_pending_settings()
             zone.set_running(False)
         if self.worker:
             self.connection_status.setText("Disconnecting; requesting STOP_ALL…")
@@ -195,7 +267,15 @@ class MainWindow(QMainWindow):
         if not self.online:
             return
         simulated = self.simulation.isChecked()
-        if not simulated and (not self.worker or not self.worker.send(commands)):
+        actions = {command.split(",")[0] for command in commands}
+        if not simulated and self.device_info is None and actions & {"SET_ZONE", "START", "START_ALL"}:
+            return
+        self.command_error = ""
+        wire_commands = list(commands)
+        if not simulated and actions & {"SET_ZONE", "START", "STOP", "START_ALL", "STOP_ALL"}:
+            if "GET_STATUS" not in actions:
+                wire_commands.append("GET_STATUS")
+        if not simulated and (not self.worker or not self.worker.send(wire_commands)):
             return
         self.command_status.setText(("SIMULATED: " if simulated else "Queued (unconfirmed): ")
                                    + " · ".join(commands))
@@ -203,7 +283,7 @@ class MainWindow(QMainWindow):
             fields = command.split(",")
             if fields[0] == "STOP_ALL":
                 for zone in self.zones:
-                    zone.debounce.stop()
+                    zone.cancel_pending_settings()
                     zone.set_running(False)
             elif fields[0] == "START_ALL":
                 for zone in self.zones:
@@ -215,7 +295,7 @@ class MainWindow(QMainWindow):
         enabled = [z for z in self.zones if z.enabled.isChecked()]
         if enabled:
             for zone in enabled:
-                zone.debounce.stop()
+                zone.cancel_pending_settings()
             self.send_commands([z.settings_command() for z in enabled]
                                + [start_all([z.zone for z in enabled])])
 

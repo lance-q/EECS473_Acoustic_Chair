@@ -7,6 +7,11 @@
 #define SINE_TABLE_SIZE             (1U << SINE_TABLE_BITS)
 #define PHASE_INDEX_SHIFT           (32U - SINE_TABLE_BITS)
 #define DAC_MID_SCALE               2048
+#define SOFT_GAIN_FULL              32768U
+#define SOFT_START_SAMPLES \
+  ((TRANSDUCER_SAMPLE_RATE_HZ * TRANSDUCER_SOFT_START_MS + 999U) / 1000U)
+#define SOFT_STOP_SAMPLES \
+  ((TRANSDUCER_SAMPLE_RATE_HZ * TRANSDUCER_SOFT_STOP_MS + 999U) / 1000U)
 
 typedef struct
 {
@@ -18,8 +23,18 @@ typedef struct
   uint16_t ramp_end_amplitude;
   uint32_t ramp_intervals;
   uint32_t ramp_elapsed;
+  /* Gain scales the entire DAC signal, including its 2048-code DC bias. */
+  uint16_t gain;
+  uint16_t gain_start;
+  uint16_t gain_target;
+  uint16_t current_amplitude;
+  uint16_t amplitude_start;
+  uint32_t gain_intervals;
+  uint32_t gain_elapsed;
+  uint32_t amplitude_intervals;
+  uint32_t amplitude_elapsed;
   bool continuous;
-  bool active;
+  bool active; /* Requested playback; a release may still be generating samples. */
 } TransducerChannelState;
 
 /* One full sine-wave cycle stored as signed Q15 samples. */
@@ -81,7 +96,7 @@ static uint16_t TransducerArray_GetSample(
     const volatile TransducerChannelState *channel)
 {
   uint32_t index = channel->phase >> PHASE_INDEX_SHIFT;
-  int32_t scaled = ((int32_t)sine_table[index] * channel->amplitude) / 32767;
+  int32_t scaled = ((int32_t)sine_table[index] * channel->current_amplitude) / 32767;
   int32_t sample = DAC_MID_SCALE + scaled;
 
   if (sample < 0){
@@ -91,31 +106,121 @@ static uint16_t TransducerArray_GetSample(
     sample = MCP4728_MAX_CODE;
   }
 
-  return (uint16_t)sample;
+  return (uint16_t)(((uint32_t)sample * channel->gain) / SOFT_GAIN_FULL);
 }
 
-/* Reset and configure one channel from a new playback request. */
+/**
+ * @brief Interpolate with a smoothstep curve, whose slope is zero at both ends.
+ * @param start Initial gain or amplitude, from 0 to SOFT_GAIN_FULL.
+ * @param target Final value in the same range.
+ * @param elapsed Number of elapsed sample intervals, from zero upwards.
+ * @param intervals Transition length; zero selects target immediately.
+ * @return Interpolated value, or target once the transition has finished.
+ * @note Uses 32-bit progress division and a 64-bit multiply/shift for the curve.
+ */
+static uint16_t TransducerArray_SmoothValue(uint16_t start, uint16_t target,
+                                           uint32_t elapsed, uint32_t intervals)
+{
+  if ((intervals == 0U) || (elapsed >= intervals)) return target;
+  uint32_t position = (elapsed * SOFT_GAIN_FULL) / intervals;
+  /* Evaluate the polynomial before rounding so the envelope stays monotonic. */
+  uint64_t curve = (uint64_t)position * position *
+                   (3U * SOFT_GAIN_FULL - 2U * position);
+  uint32_t weight = (uint32_t)(curve / ((uint64_t)SOFT_GAIN_FULL * SOFT_GAIN_FULL));
+  int32_t delta = (int32_t)target - (int32_t)start;
+  return (uint16_t)((int32_t)start + (delta * (int32_t)weight) / (int32_t)SOFT_GAIN_FULL);
+}
+
+/**
+ * @brief Retarget the output envelope from its current level without a jump.
+ * @param channel Non-NULL state to change; caller protects against ISR updates.
+ * @param target Envelope gain: 0 is OFF, SOFT_GAIN_FULL is normal playback.
+ * @param intervals Number of sample intervals for the transition; zero disables it.
+ * @return None (void).
+ */
+static void TransducerArray_SetGain(volatile TransducerChannelState *channel,
+                                    uint16_t target, uint32_t intervals)
+{
+  channel->gain_start = channel->gain;
+  channel->gain_target = target;
+  channel->gain_elapsed = 0U;
+  channel->gain_intervals = channel->gain == target ? 0U : intervals;
+  if (channel->gain_intervals == 0U) channel->gain = target;
+}
+
+/**
+ * @brief Schedule a soft stop while retaining the last amplitude and phase.
+ * @param channel Non-NULL state; caller protects against concurrent ISR updates.
+ * @return None (void). An already stopping/stopped channel is unchanged.
+ * @note Clear logical playback immediately; continue output until gain reaches zero.
+ */
+static void TransducerArray_ReleaseChannel(volatile TransducerChannelState *channel)
+{
+  if (!channel->active) return;
+  channel->active = false;
+  channel->samples_remaining = 0U;
+  channel->continuous = false;
+  channel->ramp_intervals = 0U;
+  channel->amplitude = channel->current_amplitude;
+  channel->amplitude_intervals = 0U;
+  TransducerArray_SetGain(channel, 0U, SOFT_STOP_SAMPLES);
+}
+
+/**
+ * @brief Advance output-gain and amplitude smoothing by one sample interval.
+ * @param channel Non-NULL state belonging to an active or releasing output.
+ * @return None (void). Updates rendered amplitude/gain; does not advance phase.
+ */
+static void TransducerArray_AdvanceEnvelope(volatile TransducerChannelState *channel)
+{
+  channel->gain = TransducerArray_SmoothValue(
+      channel->gain_start, channel->gain_target,
+      channel->gain_elapsed, channel->gain_intervals);
+  if (channel->gain_elapsed < channel->gain_intervals) channel->gain_elapsed++;
+  channel->current_amplitude = TransducerArray_SmoothValue(
+      channel->amplitude_start, channel->amplitude,
+      channel->amplitude_elapsed, channel->amplitude_intervals);
+  if (channel->amplitude_elapsed < channel->amplitude_intervals)
+    channel->amplitude_elapsed++;
+}
+
+/**
+ * @brief Load playback settings, smoothly retargeting an output already in motion.
+ * @param channel Valid zero-based channel ID.
+ * @param config Non-NULL validated playback settings.
+ * @return None (void). Caller protects the state update against interrupts.
+ * @note Preserve phase during playback/release; reset phase only from fully OFF.
+ */
 static void TransducerArray_LoadChannel(TransducerChannel channel,
                                         const TransducerPlayConfig *config)
 {
-  channels[channel].phase = 0U;
+  bool already_outputting = channels[channel].active || (channels[channel].gain != 0U);
+  if (!already_outputting)
+  {
+    channels[channel].phase = 0U;
+    channels[channel].current_amplitude = config->amplitude;
+  }
   channels[channel].phase_increment = TransducerArray_FrequencyToPhaseIncrement(config->frequency_hz);
   channels[channel].samples_remaining = TransducerArray_DurationToSamples(config->duration_ms);
+  channels[channel].amplitude_start = channels[channel].current_amplitude;
+  channels[channel].amplitude_elapsed = 0U;
+  channels[channel].amplitude_intervals = already_outputting ? SOFT_START_SAMPLES : 0U;
   channels[channel].amplitude = config->amplitude;
   channels[channel].ramp_intervals = 0U;
   channels[channel].ramp_elapsed = 0U;
   channels[channel].continuous = (config->duration_ms == TRANSDUCER_DURATION_CONTINUOUS);
   channels[channel].active = true;
+  TransducerArray_SetGain(&channels[channel], SOFT_GAIN_FULL, SOFT_START_SAMPLES);
 }
 
-/* Return true if at least one transducer channel is still active. */
+/* Keep sampling while playback or a soft-stop tail still produces output. */
 static bool TransducerArray_AnyChannelActive(void)
 {
   uint32_t channel;
 
   for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
   {
-    if (channels[channel].active) return true;
+    if (channels[channel].active || (channels[channel].gain != 0U)) return true;
   }
   return false;
 }
@@ -144,16 +249,7 @@ HAL_StatusTypeDef TransducerArray_Init(I2C_HandleTypeDef *hi2c,
 
   for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
   {
-    channels[channel].phase = 0U;
-    channels[channel].phase_increment = 0U;
-    channels[channel].samples_remaining = 0U;
-    channels[channel].amplitude = 0U;
-    channels[channel].ramp_start_amplitude = 0U;
-    channels[channel].ramp_end_amplitude = 0U;
-    channels[channel].ramp_intervals = 0U;
-    channels[channel].ramp_elapsed = 0U;
-    channels[channel].continuous = false;
-    channels[channel].active = false;
+    channels[channel] = (TransducerChannelState){0};
   }
 
   waveform_timer = sample_timer;
@@ -295,6 +391,37 @@ HAL_StatusTypeDef TransducerArray_PlayTogether(
   return TransducerArray_StartTimer();
 }
 
+/* See transducer_array.h for purpose, arguments, and return value. */
+HAL_StatusTypeDef TransducerArray_PlayOnly(
+    const TransducerPlayConfig configs[TRANSDUCER_CHANNEL_COUNT],
+    uint32_t channel_mask)
+{
+  uint32_t channel;
+  uint32_t interrupt_state;
+
+  if (!initialized || (configs == NULL) || (channel_mask == 0U) ||
+      ((channel_mask & ~TRANSDUCER_CHANNEL_MASK_ALL) != 0U)) return HAL_ERROR;
+
+  for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
+    if (((channel_mask & (1UL << channel)) != 0U) &&
+        !TransducerArray_ConfigIsValid(&configs[channel])) return HAL_ERROR;
+
+  interrupt_state = __get_PRIMASK();
+  __disable_irq();
+  for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
+  {
+    if ((channel_mask & (1UL << channel)) != 0U)
+      TransducerArray_LoadChannel(channel, &configs[channel]);
+    else
+    {
+      TransducerArray_ReleaseChannel(&channels[channel]);
+    }
+  }
+  stop_timer_after_transfer = false;
+  if (interrupt_state == 0U) __enable_irq();
+  return TransducerArray_StartTimer();
+}
+
 void TransducerArray_Stop(TransducerChannel channel)
 {
   uint32_t interrupt_state;
@@ -306,9 +433,7 @@ void TransducerArray_Stop(TransducerChannel channel)
 
   interrupt_state = __get_PRIMASK();
   __disable_irq();
-  channels[channel].active = false;
-  channels[channel].samples_remaining = 0U;
-  channels[channel].continuous = false;
+  TransducerArray_ReleaseChannel(&channels[channel]);
   if (interrupt_state == 0U)
   {
     __enable_irq();
@@ -329,9 +454,7 @@ void TransducerArray_StopAll(void)
   __disable_irq();
   for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
   {
-    channels[channel].active = false;
-    channels[channel].samples_remaining = 0U;
-    channels[channel].continuous = false;
+    TransducerArray_ReleaseChannel(&channels[channel]);
   }
   if (interrupt_state == 0U)
   {
@@ -374,9 +497,9 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
 
   for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
   {
-    if (channels[channel].active)
+    if (channels[channel].active || (channels[channel].gain != 0U))
     {
-      if (channels[channel].ramp_intervals != 0U)
+      if (channels[channel].active && (channels[channel].ramp_intervals != 0U))
       {
         int32_t delta = (int32_t)channels[channel].ramp_end_amplitude -
                         (int32_t)channels[channel].ramp_start_amplitude;
@@ -386,30 +509,18 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
                 channels[channel].ramp_intervals);
         channels[channel].ramp_elapsed++;
       }
+      TransducerArray_AdvanceEnvelope(&channels[channel]);
       samples[channel] = TransducerArray_GetSample(&channels[channel]);
       channels[channel].phase += channels[channel].phase_increment;
-      /* Send the final sample before the following callback sends zero. */
+      /* Include the final sample and release tail before stopping the timer. */
       any_active = true;
 
-      if (channels[channel].continuous)
-      {
-        any_active = true;
-      }
-      else
+      if (channels[channel].active && !channels[channel].continuous)
       {
         if (channels[channel].samples_remaining > 0U)
-        {
           channels[channel].samples_remaining--;
-        }
-
         if (channels[channel].samples_remaining == 0U)
-        {
-          channels[channel].active = false;
-        }
-        else
-        {
-          any_active = true;
-        }
+          TransducerArray_ReleaseChannel(&channels[channel]);
       }
     }
   }

@@ -26,4 +26,19 @@
 #define TRANSDUCER_MAX_FREQUENCY_HZ \
   ((TRANSDUCER_SAMPLE_RATE_HZ / 4U < 500U) ? TRANSDUCER_SAMPLE_RATE_HZ / 4U : 500U)
 
+#define LAPTOP_BAUD_RATE 115200U
+
+/* Fade the complete DAC signal (DC bias and sine) on start/stop.
+ * Start time also smooths amplitude updates. Set either time to 0 to disable
+ * that fade. Tune these values and rebuild if a longer transition is needed. */
+#ifndef TRANSDUCER_SOFT_START_MS
+#define TRANSDUCER_SOFT_START_MS 50U
+#endif
+#ifndef TRANSDUCER_SOFT_STOP_MS
+#define TRANSDUCER_SOFT_STOP_MS 50U
+#endif
+#if (TRANSDUCER_SOFT_START_MS > 1000U) || (TRANSDUCER_SOFT_STOP_MS > 1000U)
+#error "Soft-start/stop times must be 0..1000 milliseconds"
+#endif
+
 #endif /* TRANSDUCER_CONFIG_H */

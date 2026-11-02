@@ -13,9 +13,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 import serial
 from laptop_interface.gui import MainWindow
-from laptop_interface.protocol import LineDecoder, parse_sensor, set_zone, start_all
+from laptop_interface.protocol import (
+    LineDecoder, parse_device_info, parse_device_state, parse_sensor,
+    set_zone, start_all, zone_command,
+)
 from laptop_interface.recording import Recorder
 from laptop_interface.serial_comm import SerialWorker
+from laptop_interface.transducer_control import ZonePanel
 
 
 APP = QApplication.instance() or QApplication([])
@@ -57,8 +61,25 @@ class ProtocolTests(unittest.TestCase):
     def test_commands(self):
         self.assertEqual(set_zone(1, 120, 60), "SET_ZONE,1,120,60")
         self.assertEqual(start_all([1, 3]), "START_ALL,1,3")
+        self.assertEqual(set_zone(32, 120, 50), "SET_ZONE,32,120,50")
+        self.assertEqual(zone_command("STOP", 5), "STOP,5")
         with self.assertRaises(ValueError):
-            set_zone(5, 120, 50)
+            set_zone(33, 120, 50)
+        with self.assertRaises(ValueError):
+            start_all([1, 1])
+
+    def test_device_capabilities_and_state(self):
+        info = parse_device_info("INFO,5,2000,500,500")
+        self.assertEqual(info.transducer_count, 5)
+        self.assertEqual(info.max_amplitude_code, 500)
+        self.assertEqual(parse_device_state("STATE,32,2147483648"), (32, 1 << 31))
+        for line in ("INFO,0,4000,500,500", "INFO,33,4000,500,500",
+                     "INFO,4,4000,5000,500", "INFO,4,4000,500,0", "INFO,bad"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse_device_info(line)
+        for line in ("STATE,4,16", "STATE,4,-1", "STATE,0,0", "STATE,4,bad"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                parse_device_state(line)
 
 
 class RecordingTests(unittest.TestCase):
@@ -111,6 +132,64 @@ class SerialTests(unittest.TestCase):
         self.assertIn("device unplugged", errors[0])
 
 
+class SliderTests(unittest.TestCase):
+    def setUp(self):
+        self.panel = ZonePanel(1, 30, 300)
+        self.sent = []
+        self.panel.commands.connect(self.sent.append)
+
+    def tearDown(self):
+        self.panel.cancel_pending_settings()
+        self.panel.deleteLater()
+        APP.processEvents()
+
+    def test_continuous_drag_sends_before_release(self):
+        for slider, start in ((self.panel.frequency_slider, 100),
+                              (self.panel.amplitude_slider, 1)):
+            with self.subTest(slider=slider):
+                self.panel.cancel_pending_settings()
+                self.sent.clear()
+                slider.setSliderDown(True)
+                for value in range(start, start + 60):
+                    slider.setSliderPosition(value)
+                    APP.processEvents()
+                    time.sleep(0.005)
+                # Updates must arrive during sustained motion, before release.
+                self.assertTrue(slider.isSliderDown())
+                self.assertGreaterEqual(len(self.sent), 4)
+                self.assertLess(len(self.sent), 30)
+                slider.setSliderDown(False)
+                self.assertEqual(self.sent[-1], [self.panel.settings_command()])
+
+    def test_release_flushes_latest_combined_settings(self):
+        self.panel.frequency_slider.setSliderDown(True)
+        self.panel.frequency_slider.setSliderPosition(80)
+        self.assertEqual(self.sent, [["SET_ZONE,1,80,0"]])
+        self.panel.frequency_slider.setSliderPosition(90)
+        self.panel.amplitude.setValue(65)
+        self.assertEqual(len(self.sent), 1)
+        self.panel.frequency_slider.setSliderDown(False)
+        self.assertEqual(self.sent[-1], ["SET_ZONE,1,90,65"])
+        self.assertFalse(pump_until(lambda: len(self.sent) > 2, seconds=0.1))
+
+    def test_stop_disable_and_cancel_discard_pending_settings(self):
+        for action in (self.panel.stop,
+                       lambda: self.panel.enabled.setChecked(False),
+                       self.panel.cancel_pending_settings):
+            with self.subTest(action=action):
+                self.panel.enabled.setChecked(True)
+                self.panel.cancel_pending_settings()
+                self.sent.clear()
+                self.panel.frequency.setValue(80)
+                self.panel.frequency.setValue(90)
+                self.assertTrue(self.panel.settings_pending)
+                action()
+                count = len(self.sent)
+                self.assertFalse(pump_until(lambda: len(self.sent) > count, seconds=0.1))
+                self.assertFalse(self.panel.settings_pending)
+                self.panel.frequency.setValue(50)
+
+
 class WindowTests(unittest.TestCase):
     def setUp(self):
         self.window = MainWindow(30, 300)
@@ -132,6 +211,30 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(self.window.controls.isEnabled())
         self.assertEqual(self.window.zones[0].frequency.minimum(), 30)
         self.assertEqual(self.window.zones[0].frequency.maximum(), 300)
+
+    def test_firmware_discovery_and_confirmed_state(self):
+        self.window.online = True
+        self.window.update_controls()
+        self.assertFalse(self.window.controls.isEnabled())
+        self.window.device_message("INFO,5,500,125,500")
+        self.assertTrue(self.window.controls.isEnabled())
+        self.assertEqual(len(self.window.zones), 5)
+        self.assertEqual(self.window.zones[-1].frequency.maximum(), 125)
+        self.assertEqual(self.window.zones[-1].title(), "Transducer 5")
+        self.window.device_message("STATE,5,17")
+        self.assertEqual([z.running for z in self.window.zones], [True, False, False, False, True])
+        self.assertEqual(self.window.zones[-1].state.text(), "Running (device)")
+        self.window.device_message("ERR command")
+        self.window.device_message("STATE,5,17")
+        self.assertIn("rejected", self.window.command_status.text())
+        self.window.device_message("STATE,5,0")
+        self.assertTrue(all(not z.running for z in self.window.zones))
+
+    def test_invalid_info_does_not_enable_controls(self):
+        self.window.online = True
+        self.window.device_message("INFO,33,4000,500,500")
+        self.assertIsNone(self.window.device_info)
+        self.assertFalse(self.window.controls.isEnabled())
 
     def test_simulation_controls_recording_and_disconnect(self):
         self.simulate()

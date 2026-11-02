@@ -22,6 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "transducer_array.h"
+#include "laptop_serial.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,8 +32,6 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define TRANSDUCER_DEMO_FREQUENCY_HZ 50U
-#define TRANSDUCER_DEMO_DURATION_MS  5000U
 
 /* USER CODE END PD */
 
@@ -48,8 +47,6 @@ DMA_HandleTypeDef hdma_i2c1_tx;
 TIM_HandleTypeDef htim6;
 
 /* USER CODE BEGIN PV */
-/* Each channel keeps its own ramp direction, as in the working demo. */
-static bool channel_rising[TRANSDUCER_COUNT];
 
 /* USER CODE END PV */
 
@@ -110,11 +107,8 @@ int main(void)
     Error_Handler();
   }
 
-  /* Match the working demo: A/C/... start rising, B/D/... start falling. */
-  for (uint32_t channel = 0U; channel < TRANSDUCER_COUNT; channel++)
-  {
-    channel_rising[channel] = ((channel % 2U) == 0U);
-  }
+  /* Initialization leaves every output OFF. Only laptop commands start playback. */
+  LaptopSerial_Init();
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -134,25 +128,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* Start each idle channel individually, preserving the working playback
-     * order and alternating five-second ramps without an outer IRQ lock. */
-    for (uint32_t channel = 0U; channel < TRANSDUCER_COUNT; channel++)
-    {
-      if (!TransducerArray_IsPlaying(channel))
-      {
-        if (TransducerArray_PlayAmplitudeRamp(
-                channel, TRANSDUCER_DEMO_FREQUENCY_HZ, TRANSDUCER_DEMO_DURATION_MS,
-                channel_rising[channel] ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
-                channel_rising[channel] ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
-        {
-          Error_Handler();
-        }
-        else
-        {
-          channel_rising[channel] = !channel_rising[channel];
-        }
-      }
-    }
+    /* Handle commands in main; existing timer/DMA callbacks generate samples. */
+    LaptopSerial_Poll();
   }
   /* USER CODE END 3 */
 }

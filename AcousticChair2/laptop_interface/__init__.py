@@ -1,1 +1,1 @@
-"""Desktop controls for the acoustic chair, independent of its firmware."""
+"""Desktop controls using the acoustic chair firmware serial protocol."""
