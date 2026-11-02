@@ -2,35 +2,18 @@
 
 #define MCP4728_I2C_TIMEOUT_MS 10U
 
-/**
- * @brief Pulse LDAC low then high to apply staged samples to the analog outputs.
- *
- * @param dac Non-NULL initialized driver containing the LDAC port and pin.
- * @return None (void).
- * @note All chips wired to this LDAC signal latch their staged samples together.
- */
 static void MCP4728_PulseLdac(const MCP4728_HandleTypeDef *dac)
 {
   HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_SET);
 }
 
-/**
- * @brief Encode one 12-bit DAC code into the two-byte fast-write representation.
- *
- * @param buffer Writable destination with room for two bytes.
- * @param value DAC code, from 0 to MCP4728_MAX_CODE; caller validates the range.
- * @return None (void).
- * @note High data bits go first; power-down bits remain zero. No I2C transfer occurs here.
- */
 static void MCP4728_EncodeFastWrite(uint8_t *buffer, uint16_t value)
 {
   buffer[0] = (uint8_t)((value >> 8) & 0x0FU);
   buffer[1] = (uint8_t)(value & 0xFFU);
 }
 
-/* MCP4728_Init():
- * See mcp4728.h for purpose, arguments, and return value. */
 HAL_StatusTypeDef MCP4728_Init(MCP4728_HandleTypeDef *dac,
                                I2C_HandleTypeDef *hi2c,
                                uint8_t address,
@@ -64,7 +47,7 @@ HAL_StatusTypeDef MCP4728_Init(MCP4728_HandleTypeDef *dac,
     return status;
   }
 
-  /* Clear every physical output, including any unused transducer channels. */
+  /* Fast-write zero to A-D so the unused fourth output is also safe. */
   status = HAL_I2C_Master_Transmit(dac->hi2c,
                                    (uint16_t)(dac->address << 1),
                                    zero_all_channels,
@@ -78,8 +61,6 @@ HAL_StatusTypeDef MCP4728_Init(MCP4728_HandleTypeDef *dac,
   return status;
 }
 
-/* MCP4728_WriteABC_DMA():
- * See mcp4728.h for purpose, arguments, and return value. */
 HAL_StatusTypeDef MCP4728_WriteABC_DMA(MCP4728_HandleTypeDef *dac,
                                        uint16_t value_a,
                                        uint16_t value_b,
@@ -123,38 +104,23 @@ HAL_StatusTypeDef MCP4728_WriteABC_DMA(MCP4728_HandleTypeDef *dac,
   return status;
 }
 
-/* MCP4728_IsBusy():
- * See mcp4728.h for purpose, arguments, and return value. */
 bool MCP4728_IsBusy(const MCP4728_HandleTypeDef *dac)
 {
   return (dac != NULL) && dac->tx_busy;
 }
 
-/* MCP4728_TxCompleteCallback():
- * See mcp4728.h for purpose, arguments, and return value. */
 void MCP4728_TxCompleteCallback(MCP4728_HandleTypeDef *dac,
                                 I2C_HandleTypeDef *hi2c)
-{
-  MCP4728_CompleteTransfer(dac, hi2c, true);
-}
-
-/* MCP4728_CompleteTransfer():
- * See mcp4728.h for purpose, arguments, and return value. */
-void MCP4728_CompleteTransfer(MCP4728_HandleTypeDef *dac,
-                              I2C_HandleTypeDef *hi2c,
-                              bool latch_outputs)
 {
   if ((dac == NULL) || (hi2c != dac->hi2c))
   {
     return;
   }
 
-  if (latch_outputs) MCP4728_PulseLdac(dac);
+  MCP4728_PulseLdac(dac);
   dac->tx_busy = false;
 }
 
-/* MCP4728_ErrorCallback():
- * See mcp4728.h for purpose, arguments, and return value. */
 void MCP4728_ErrorCallback(MCP4728_HandleTypeDef *dac,
                            I2C_HandleTypeDef *hi2c)
 {
@@ -168,11 +134,13 @@ void MCP4728_ErrorCallback(MCP4728_HandleTypeDef *dac,
   dac->error_count++;
 }
 
-/* MCP4728_WriteFrame_DMA():
- * See mcp4728.h for purpose, arguments, and return value. */
-HAL_StatusTypeDef MCP4728_WriteFrame_DMA(MCP4728_HandleTypeDef *dac,
-                                         const uint16_t values[4])
+/* See mcp4728.h for purpose, arguments, and return value. The original
+ * single-chip functions above remain unchanged from the working version. */
+void MCP4728_CompleteTransfer(MCP4728_HandleTypeDef *dac,
+                              I2C_HandleTypeDef *hi2c,
+                              bool latch_outputs)
 {
-  if (values == NULL) return HAL_ERROR;
-  return MCP4728_WriteABC_DMA(dac, values[0], values[1], values[2], values[3]);
+  if ((dac == NULL) || (hi2c != dac->hi2c)) return;
+  if (latch_outputs) MCP4728_PulseLdac(dac);
+  dac->tx_busy = false;
 }

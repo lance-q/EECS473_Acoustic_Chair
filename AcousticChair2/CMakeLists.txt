@@ -46,8 +46,6 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     hw/src/mcp4728.c
     hw/src/transducer_array.c
-    hw/src/laptop_commands.c
-    hw/src/laptop_serial.c
 )
 
 # Add include paths

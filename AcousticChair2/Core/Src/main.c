@@ -22,7 +22,6 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "transducer_array.h"
-#include "laptop_serial.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -32,6 +31,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define TRANSDUCER_DEMO_FREQUENCY_HZ 50U
+#define TRANSDUCER_DEMO_DURATION_MS  5000U
 
 /* USER CODE END PD */
 
@@ -47,6 +48,9 @@ DMA_HandleTypeDef hdma_i2c1_tx;
 TIM_HandleTypeDef htim6;
 
 /* USER CODE BEGIN PV */
+/* Each channel keeps its own ramp direction, as in the working demo. */
+static bool channel_rising[TRANSDUCER_COUNT];
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -106,8 +110,11 @@ int main(void)
     Error_Handler();
   }
 
-  /* No playback starts here: every output remains OFF until a command arrives. */
-  LaptopSerial_Init();
+  /* Match the working demo: A/C/... start rising, B/D/... start falling. */
+  for (uint32_t channel = 0U; channel < TRANSDUCER_COUNT; channel++)
+  {
+    channel_rising[channel] = ((channel % 2U) == 0U);
+  }
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -127,9 +134,25 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* Collect laptop commands and dispatch them outside interrupt context.
-     * Waveform generation continues independently in the timer/DMA callbacks. */
-    LaptopSerial_Poll();
+    /* Start each idle channel individually, preserving the working playback
+     * order and alternating five-second ramps without an outer IRQ lock. */
+    for (uint32_t channel = 0U; channel < TRANSDUCER_COUNT; channel++)
+    {
+      if (!TransducerArray_IsPlaying(channel))
+      {
+        if (TransducerArray_PlayAmplitudeRamp(
+                channel, TRANSDUCER_DEMO_FREQUENCY_HZ, TRANSDUCER_DEMO_DURATION_MS,
+                channel_rising[channel] ? 0U : TRANSDUCER_DEFAULT_AMPLITUDE,
+                channel_rising[channel] ? TRANSDUCER_DEFAULT_AMPLITUDE : 0U) != HAL_OK)
+        {
+          Error_Handler();
+        }
+        else
+        {
+          channel_rising[channel] = !channel_rising[channel];
+        }
+      }
+    }
   }
   /* USER CODE END 3 */
 }
@@ -334,40 +357,18 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
-/**
- * @brief Forward timer sample ticks to the transducer waveform generator.
- *
- * @param htim Peripheral handle supplied by HAL; unrelated peripherals are ignored by the
- *   array.
- * @return None (void).
- * @note Invoked by HAL in interrupt context; application code normally does not call this directly.
- */
+/* USER CODE BEGIN 4 */
+
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   TransducerArray_TimerCallback(htim);
 }
 
-/**
- * @brief Forward I2C DMA completion to the transducer array scheduler.
- *
- * @param hi2c Peripheral handle supplied by HAL; unrelated peripherals are ignored by the
- *   array.
- * @return None (void).
- * @note Invoked by HAL in interrupt context; application code normally does not call this directly.
- */
 void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef *hi2c)
 {
   TransducerArray_I2CTxCompleteCallback(hi2c);
 }
 
-/**
- * @brief Forward I2C transfer errors to transducer recovery handling.
- *
- * @param hi2c Peripheral handle supplied by HAL; unrelated peripherals are ignored by the
- *   array.
- * @return None (void).
- * @note Invoked by HAL in interrupt context; application code normally does not call this directly.
- */
 void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
 {
   TransducerArray_I2CErrorCallback(hi2c);

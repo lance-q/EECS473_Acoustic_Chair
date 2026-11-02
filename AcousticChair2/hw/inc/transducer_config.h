@@ -1,32 +1,29 @@
 #ifndef TRANSDUCER_CONFIG_H
 #define TRANSDUCER_CONFIG_H
 
-/* Change only this number to select how many wired transducers to use.
- * Each MCP4728 drives four channels; chips must have consecutive addresses
- * starting at 0x60 and share I2C1 and LDAC. This bus supports 1..32 outputs. */
+/* TODO: Change only this macro when changing the number of independently
+ * driven outputs. Rebuild after changing it. Each MCP4728 provides four outputs;
+ * additional chips must be wired to I2C1 with addresses 0x61, 0x62, ... 0x67.
+ * All chips share the LDAC signal. The first chip remains at 0x60. */
 #ifndef TRANSDUCER_COUNT
-/* TODO: When the transducer count changes, set this value to the number of
- * independently driven DAC outputs (1..32), then rebuild and flash.
- * This is the only required firmware edit for a count change; array sizes,
- * channel validation, DAC selection, and sample timing update automatically. */
 #define TRANSDUCER_COUNT 4U
 #endif
 
 #if (TRANSDUCER_COUNT < 1U) || (TRANSDUCER_COUNT > 32U)
-#error "TRANSDUCER_COUNT must be between 1 and 32 on this I2C bus"
+#error "TRANSDUCER_COUNT must be 1..32 for this MCP4728 I2C bus"
 #endif
 
-/* TODO: When the count requires more DAC chips, connect enough MCP4728s with
- * consecutive addresses from 0x60 and shared I2C/LDAC wiring. This is a hardware
- * change; the DAC count formula below needs no edit. Check the resulting
- * frequency limit against the laptop's requested frequencies. */
 #define TRANSDUCER_DAC_COUNT ((TRANSDUCER_COUNT + 3U) / 4U)
-/* Allow one 250 us transfer slot per DAC on the existing 400 kHz I2C bus.
- * TIM6 uses a 1 MHz tick. Larger arrays trade waveform rate for more outputs. */
-#define TRANSDUCER_SAMPLE_PERIOD_TICKS (250U * TRANSDUCER_DAC_COUNT)
-#define TRANSDUCER_SAMPLE_RATE_HZ (1000000U / TRANSDUCER_SAMPLE_PERIOD_TICKS)
+/* Reserve 250 us per chip, rounding the chip count up to a power of two.
+ * These rates divide the 1 MHz timer tick exactly. One chip keeps the working
+ * version's 4000 Hz sampling and 500 Hz frequency limit without any change. */
+#define TRANSDUCER_TRANSFER_SLOTS \
+  ((TRANSDUCER_DAC_COUNT <= 1U) ? 1U : \
+   (TRANSDUCER_DAC_COUNT <= 2U) ? 2U : \
+   (TRANSDUCER_DAC_COUNT <= 4U) ? 4U : 8U)
+#define TRANSDUCER_SAMPLE_RATE_HZ (4000U / TRANSDUCER_TRANSFER_SLOTS)
+#define TRANSDUCER_SAMPLE_PERIOD_TICKS (1000000U / TRANSDUCER_SAMPLE_RATE_HZ)
 #define TRANSDUCER_MAX_FREQUENCY_HZ \
   ((TRANSDUCER_SAMPLE_RATE_HZ / 4U < 500U) ? TRANSDUCER_SAMPLE_RATE_HZ / 4U : 500U)
-#define LAPTOP_BAUD_RATE 115200U
 
 #endif /* TRANSDUCER_CONFIG_H */

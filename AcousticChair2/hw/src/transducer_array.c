@@ -36,23 +36,19 @@ static const int16_t sine_table[SINE_TABLE_SIZE] =
 };
 
 static MCP4728_HandleTypeDef dacs[TRANSDUCER_DAC_COUNT];
-/* A complete frame is kept stable while DMA sends each chip in turn. */
-static uint16_t frame[TRANSDUCER_DAC_COUNT * 4U];
+#if TRANSDUCER_DAC_COUNT > 1U
+/* Only multi-chip builds need a frame that outlives the timer callback. */
+static uint16_t pending_frame[TRANSDUCER_DAC_COUNT * 4U];
 static volatile bool frame_busy;
 static volatile uint32_t transfer_dac;
+#endif
 static TIM_HandleTypeDef *waveform_timer;
 static volatile TransducerChannelState channels[TRANSDUCER_CHANNEL_COUNT];
 static bool initialized;
 static volatile bool stop_timer_after_transfer;
 static volatile uint32_t underrun_count;
 
-/**
- * @brief Check the supported frequency and amplitude limits for one configuration.
- *
- * @param config Configuration to inspect; NULL is rejected.
- * @return true for a non-NULL configuration with valid frequency/amplitude; false otherwise.
- * @note Any duration value is accepted here; ramp callers separately reject duration zero.
- */
+/* Check that frequency and amplitude are within the supported range. */
 static bool TransducerArray_ConfigIsValid(const TransducerPlayConfig *config)
 {
   return (config != NULL) &&
@@ -61,18 +57,10 @@ static bool TransducerArray_ConfigIsValid(const TransducerPlayConfig *config)
          (config->amplitude <= TRANSDUCER_MAX_AMPLITUDE_CODE);
 }
 
-/**
- * @brief Convert milliseconds to whole sample intervals, rounding up.
- *
- * @param duration_ms Duration in milliseconds; zero converts to zero samples.
- * @return Rounded-up sample count, capped at UINT32_MAX.
- * @note Uses the exact timer interval. Callers interpret a zero duration as continuous playback.
- */
+/* Convert a duration in milliseconds to a rounded-up sample count. */
 static uint32_t TransducerArray_DurationToSamples(uint32_t duration_ms)
 {
-  uint64_t samples = ((uint64_t)duration_ms * 1000U +
-                      TRANSDUCER_SAMPLE_PERIOD_TICKS - 1U) /
-                     TRANSDUCER_SAMPLE_PERIOD_TICKS;
+  uint64_t samples = ((uint64_t)duration_ms * TRANSDUCER_SAMPLE_RATE_HZ + 999U) / 1000U;
 
   if (samples > UINT32_MAX)
   {
@@ -82,25 +70,13 @@ static uint32_t TransducerArray_DurationToSamples(uint32_t duration_ms)
   return (uint32_t)samples;
 }
 
-/**
- * @brief Convert sine frequency into a 32-bit phase advance per sample.
- *
- * @param frequency_hz Sine-wave frequency in Hz, from 1 to TRANSDUCER_MAX_FREQUENCY_HZ.
- * @return Phase increment; a full cycle corresponds to 2^32 phase units.
- * @note Caller must validate the frequency before using this helper.
- */
+/* Convert frequency to the per-sample increment for the 32-bit DDS phase. */
 static uint32_t TransducerArray_FrequencyToPhaseIncrement(uint32_t frequency_hz)
 {
-  return (uint32_t)(((uint64_t)frequency_hz *
-                     TRANSDUCER_SAMPLE_PERIOD_TICKS << 32) / 1000000U);
+  return (uint32_t)(((uint64_t)frequency_hz << 32) / TRANSDUCER_SAMPLE_RATE_HZ);
 }
 
-/**
- * @brief Calculate a midpoint-centered sine sample from the current phase and amplitude.
- *
- * @param channel Non-NULL pointer to the channel state to read; state is not advanced here.
- * @return DAC code clamped to 0..MCP4728_MAX_CODE.
- */
+/* Calculate the current channel sample and clamp it to the DAC range. */
 static uint16_t TransducerArray_GetSample(
     const volatile TransducerChannelState *channel)
 {
@@ -118,15 +94,7 @@ static uint16_t TransducerArray_GetSample(
   return (uint16_t)sample;
 }
 
-/**
- * @brief Replace one channel state with a fresh playback request and zero phase.
- *
- * @param channel Zero-based output ID, from 0 to TRANSDUCER_COUNT - 1.
- * @param config Non-NULL, already validated frequency, duration, and amplitude settings.
- * @return None (void).
- * @note Caller must prevent concurrent ISR state updates and validate the channel/configuration.
- * @note Marks the channel active and clears any previous ramp; does not start the timer.
- */
+/* Reset and configure one channel from a new playback request. */
 static void TransducerArray_LoadChannel(TransducerChannel channel,
                                         const TransducerPlayConfig *config)
 {
@@ -140,13 +108,7 @@ static void TransducerArray_LoadChannel(TransducerChannel channel,
   channels[channel].active = true;
 }
 
-/**
- * @brief Check whether any configured output still has active playback.
- *
- * @par Arguments
- * None.
- * @return true if at least one channel is active; false if all channels are inactive.
- */
+/* Return true if at least one transducer channel is still active. */
 static bool TransducerArray_AnyChannelActive(void)
 {
   uint32_t channel;
@@ -158,23 +120,15 @@ static bool TransducerArray_AnyChannelActive(void)
   return false;
 }
 
-/**
- * @brief Start sample interrupts unless the configured timer is already busy.
- *
- * @par Arguments
- * None.
- * @return HAL_OK if already busy; otherwise the status returned by HAL_TIM_Base_Start_IT().
- * @note Requires successful array initialization and a valid waveform_timer pointer.
- */
+/* Start periodic sample interrupts unless the timer is already running. */
 static HAL_StatusTypeDef TransducerArray_StartTimer(void)
 {
   if (waveform_timer->State == HAL_TIM_STATE_BUSY) return HAL_OK;
 
+
   return HAL_TIM_Base_Start_IT(waveform_timer);
 }
 
-/* TransducerArray_Init():
- * See transducer_array.h for purpose, arguments, and return value. */
 HAL_StatusTypeDef TransducerArray_Init(I2C_HandleTypeDef *hi2c,
                                        TIM_HandleTypeDef *sample_timer,
                                        GPIO_TypeDef *ldac_port,
@@ -207,7 +161,10 @@ HAL_StatusTypeDef TransducerArray_Init(I2C_HandleTypeDef *hi2c,
   underrun_count = 0U;
 
   initialized = false;
+#if TRANSDUCER_DAC_COUNT > 1U
   frame_busy = false;
+  transfer_dac = 0U;
+#endif
   for (uint32_t chip = 0U; chip < TRANSDUCER_DAC_COUNT; chip++)
   {
     status = MCP4728_Init(&dacs[chip], hi2c,
@@ -219,8 +176,6 @@ HAL_StatusTypeDef TransducerArray_Init(I2C_HandleTypeDef *hi2c,
   return status;
 }
 
-/* TransducerArray_Play():
- * See transducer_array.h for purpose, arguments, and return value. */
 HAL_StatusTypeDef TransducerArray_Play(TransducerChannel channel,
                                        uint32_t frequency_hz,
                                        uint32_t duration_ms)
@@ -231,8 +186,6 @@ HAL_StatusTypeDef TransducerArray_Play(TransducerChannel channel,
                                            TRANSDUCER_DEFAULT_AMPLITUDE);
 }
 
-/* TransducerArray_PlayWithAmplitude():
- * See transducer_array.h for purpose, arguments, and return value. */
 HAL_StatusTypeDef TransducerArray_PlayWithAmplitude(TransducerChannel channel,
                                                     uint32_t frequency_hz,
                                                     uint32_t duration_ms,
@@ -264,8 +217,6 @@ HAL_StatusTypeDef TransducerArray_PlayWithAmplitude(TransducerChannel channel,
   return TransducerArray_StartTimer();
 }
 
-/* TransducerArray_PlayAmplitudeRamp():
- * See transducer_array.h for purpose, arguments, and return value. */
 HAL_StatusTypeDef TransducerArray_PlayAmplitudeRamp(TransducerChannel channel,
                                                     uint32_t frequency_hz,
                                                     uint32_t duration_ms,
@@ -302,22 +253,9 @@ HAL_StatusTypeDef TransducerArray_PlayAmplitudeRamp(TransducerChannel channel,
   return TransducerArray_StartTimer();
 }
 
-/**
- * @brief Validate and apply a multi-channel start request in one interrupt-protected update.
- *
- * @param configs Non-NULL array of TRANSDUCER_COUNT configurations; only selected entries
- *   are read.
- * @param channel_mask Nonzero 32-bit selection: bit n selects channel n; bits beyond the
- *   configured count must be zero.
- * @param stop_unselected true to stop unselected channels; false to preserve their playback.
- * @return HAL_OK if playback is configured and the timer is running; HAL_ERROR for invalid
- *   arguments or an uninitialized array; otherwise the HAL timer-start status.
- * @note Invalid input is rejected before any state changes; selected channels restart at zero
- *   phase.
- */
-static HAL_StatusTypeDef TransducerArray_StartSelected(
+HAL_StatusTypeDef TransducerArray_PlayTogether(
     const TransducerPlayConfig configs[TRANSDUCER_CHANNEL_COUNT],
-    uint32_t channel_mask, bool stop_unselected)
+    uint32_t channel_mask)
 {
   uint32_t channel;
   uint32_t interrupt_state;
@@ -347,12 +285,6 @@ static HAL_StatusTypeDef TransducerArray_StartSelected(
       TransducerArray_LoadChannel((TransducerChannel)channel,
                                   &configs[channel]);
     }
-    else if (stop_unselected)
-    {
-      channels[channel].active = false;
-      channels[channel].samples_remaining = 0U;
-      channels[channel].continuous = false;
-    }
   }
   stop_timer_after_transfer = false;
   if (interrupt_state == 0U)
@@ -363,26 +295,6 @@ static HAL_StatusTypeDef TransducerArray_StartSelected(
   return TransducerArray_StartTimer();
 }
 
-/* TransducerArray_PlayTogether():
- * See transducer_array.h for purpose, arguments, and return value. */
-HAL_StatusTypeDef TransducerArray_PlayTogether(
-    const TransducerPlayConfig configs[TRANSDUCER_CHANNEL_COUNT],
-    uint32_t channel_mask)
-{
-  return TransducerArray_StartSelected(configs, channel_mask, false);
-}
-
-/* TransducerArray_PlayOnly():
- * See transducer_array.h for purpose, arguments, and return value. */
-HAL_StatusTypeDef TransducerArray_PlayOnly(
-    const TransducerPlayConfig configs[TRANSDUCER_CHANNEL_COUNT],
-    uint32_t channel_mask)
-{
-  return TransducerArray_StartSelected(configs, channel_mask, true);
-}
-
-/* TransducerArray_Stop():
- * See transducer_array.h for purpose, arguments, and return value. */
 void TransducerArray_Stop(TransducerChannel channel)
 {
   uint32_t interrupt_state;
@@ -403,8 +315,6 @@ void TransducerArray_Stop(TransducerChannel channel)
   }
 }
 
-/* TransducerArray_StopAll():
- * See transducer_array.h for purpose, arguments, and return value. */
 void TransducerArray_StopAll(void)
 {
   uint32_t channel;
@@ -429,8 +339,6 @@ void TransducerArray_StopAll(void)
   }
 }
 
-/* TransducerArray_IsPlaying():
- * See transducer_array.h for purpose, arguments, and return value. */
 bool TransducerArray_IsPlaying(TransducerChannel channel)
 {
   if (!initialized || (channel >= TRANSDUCER_CHANNEL_COUNT))
@@ -441,10 +349,10 @@ bool TransducerArray_IsPlaying(TransducerChannel channel)
   return channels[channel].active;
 }
 
-/* TransducerArray_TimerCallback():
- * See transducer_array.h for purpose, arguments, and return value. */
 void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
 {
+  /* Include unused physical pins on the last chip and always send them zero. */
+  uint16_t samples[TRANSDUCER_DAC_COUNT * 4U] = {0U};
   bool any_active = false;
   uint32_t channel;
   HAL_StatusTypeDef status;
@@ -454,15 +362,14 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
     return;
   }
 
+#if TRANSDUCER_DAC_COUNT > 1U
   if (frame_busy)
+#else
+  if (MCP4728_IsBusy(&dacs[0]))
+#endif
   {
     underrun_count++;
     return;
-  }
-
-  for (channel = 0U; channel < TRANSDUCER_DAC_COUNT * 4U; channel++)
-  {
-    frame[channel] = 0U;
   }
 
   for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
@@ -479,12 +386,16 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
                 channels[channel].ramp_intervals);
         channels[channel].ramp_elapsed++;
       }
-      frame[channel] = TransducerArray_GetSample(&channels[channel]);
+      samples[channel] = TransducerArray_GetSample(&channels[channel]);
       channels[channel].phase += channels[channel].phase_increment;
       /* Send the final sample before the following callback sends zero. */
       any_active = true;
 
-      if (!channels[channel].continuous)
+      if (channels[channel].continuous)
+      {
+        any_active = true;
+      }
+      else
       {
         if (channels[channel].samples_remaining > 0U)
         {
@@ -495,60 +406,89 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
         {
           channels[channel].active = false;
         }
+        else
+        {
+          any_active = true;
+        }
       }
     }
   }
 
-  /* Inactive channels (including unused pins on the last DAC) stay zero.
-   * Write every chip before pulsing their shared LDAC line. */
+  /* End with a zero frame instead of leaving a DC output. */
+  if (!any_active)
+  {
+    for (channel = 0U; channel < TRANSDUCER_DAC_COUNT * 4U; channel++)
+    {
+      samples[channel] = 0U;
+    }
+  }
+
+#if TRANSDUCER_DAC_COUNT > 1U
+  for (channel = 0U; channel < TRANSDUCER_DAC_COUNT * 4U; channel++)
+  {
+    pending_frame[channel] = samples[channel];
+  }
   transfer_dac = 0U;
   frame_busy = true;
   stop_timer_after_transfer = !any_active;
-  status = MCP4728_WriteFrame_DMA(&dacs[0], &frame[0]);
-  if (status != HAL_OK)
+#endif
+
+  /* Preserve the working driver's four-value write and completion path. */
+  status = MCP4728_WriteABC_DMA(&dacs[0], samples[0], samples[1], samples[2], samples[3]);
+  if (status == HAL_OK)
   {
+    stop_timer_after_transfer = !any_active;
+  }
+  else
+  {
+#if TRANSDUCER_DAC_COUNT > 1U
     frame_busy = false;
+#endif
     underrun_count++;
   }
 }
 
-/* TransducerArray_I2CTxCompleteCallback():
- * See transducer_array.h for purpose, arguments, and return value. */
 void TransducerArray_I2CTxCompleteCallback(I2C_HandleTypeDef *hi2c)
 {
+#if TRANSDUCER_DAC_COUNT == 1U
+  /* For one chip, use exactly the working driver's completion operation. */
+  MCP4728_TxCompleteCallback(&dacs[0], hi2c);
+#else
   if (!initialized || !frame_busy || (hi2c != dacs[0].hi2c)) return;
 
-  /* The bus is free now. Defer LDAC until all chips have received the frame. */
+  /* Hold shared LDAC until all chips have received this frame. */
   MCP4728_CompleteTransfer(&dacs[transfer_dac], hi2c,
                            transfer_dac + 1U == TRANSDUCER_DAC_COUNT);
   transfer_dac++;
   if (transfer_dac < TRANSDUCER_DAC_COUNT)
   {
-    if (MCP4728_WriteFrame_DMA(&dacs[transfer_dac],
-                              &frame[transfer_dac * 4U]) != HAL_OK)
+    uint16_t *values = &pending_frame[transfer_dac * 4U];
+    if (MCP4728_WriteABC_DMA(&dacs[transfer_dac],
+                             values[0], values[1], values[2], values[3]) != HAL_OK)
     {
       frame_busy = false;
       underrun_count++;
     }
     return;
   }
-
   frame_busy = false;
-  if (stop_timer_after_transfer && !TransducerArray_AnyChannelActive())
+#endif
+
+  if (initialized && (hi2c == dacs[0].hi2c) && stop_timer_after_transfer &&
+      !TransducerArray_AnyChannelActive())
   {
     HAL_TIM_Base_Stop_IT(waveform_timer);
     stop_timer_after_transfer = false;
   }
 }
 
-/* TransducerArray_I2CErrorCallback():
- * See transducer_array.h for purpose, arguments, and return value. */
 void TransducerArray_I2CErrorCallback(I2C_HandleTypeDef *hi2c)
 {
-  if (!initialized || (hi2c != dacs[0].hi2c)) return;
   for (uint32_t chip = 0U; chip < TRANSDUCER_DAC_COUNT; chip++)
   {
     MCP4728_ErrorCallback(&dacs[chip], hi2c);
   }
-  frame_busy = false; /* The next timer tick retries a complete frame. */
+#if TRANSDUCER_DAC_COUNT > 1U
+  if (initialized && (hi2c == dacs[0].hi2c)) frame_busy = false;
+#endif
 }
