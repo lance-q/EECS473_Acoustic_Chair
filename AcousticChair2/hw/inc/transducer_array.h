@@ -92,6 +92,22 @@ void TransducerArray_StopAll(void);
  * expiry even while the soft-stop tail is still being rendered. */
 bool TransducerArray_IsPlaying(TransducerChannel channel);
 
+/**
+ * @brief Play A, B, C, D sequentially with independent playback settings.
+ * @param configs Non-NULL array of four configurations, ordered A through D.
+ *   Each duration includes the configured soft start and soft-stop tail and
+ *   must exceed their combined duration.
+ * @param cycles Number of complete sequences; zero repeats indefinitely.
+ * @return HAL_OK on completion; HAL_ERROR for invalid input/uninitialized array;
+ *   otherwise the playback timer-start HAL status.
+ * @note Blocking: call from main with interrupts enabled. Stops existing outputs
+ *   before starting. Waits for each soft-stop tail before starting the next
+ *   channel; durations have millisecond polling/delay overhead. Infinite playback
+ *   does not return to main to service laptop commands.
+ */
+HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[4],
+                                    uint32_t cycles);
+
 /* Generate and send the next sample frame from the sample-timer ISR. */
 void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim);
 

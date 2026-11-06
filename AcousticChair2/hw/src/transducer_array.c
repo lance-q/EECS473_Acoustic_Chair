@@ -472,6 +472,69 @@ bool TransducerArray_IsPlaying(TransducerChannel channel)
   return channels[channel].active;
 }
 
+/**
+ * @brief Run sequential A-D playback using the existing soft gain envelope.
+ * @note Validate all four settings before changing outputs. Playback duration
+ *   includes attack in the driver; reserve the release time from each total.
+ */
+HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[4],
+                                    uint32_t cycles)
+{
+  const TransducerChannel sequence[4] = {
+    TRANSDUCER_CHANNEL_A, TRANSDUCER_CHANNEL_B,
+    TRANSDUCER_CHANNEL_C, TRANSDUCER_CHANNEL_D
+  };
+  uint32_t completed = 0U;
+  uint32_t i;
+  HAL_StatusTypeDef status;
+
+  if (!initialized || (configs == NULL) || (TRANSDUCER_CHANNEL_COUNT < 4U))
+  {
+    return HAL_ERROR;
+  }
+
+  for (i = 0U; i < 4U; i++)
+  {
+    if (!TransducerArray_ConfigIsValid(&configs[i]) ||
+        (configs[i].duration_ms <=
+         TRANSDUCER_SOFT_START_MS + TRANSDUCER_SOFT_STOP_MS))
+    {
+      return HAL_ERROR;
+    }
+  }
+
+  TransducerArray_StopAll();
+  HAL_Delay(TRANSDUCER_SOFT_STOP_MS + 1U);
+
+  while ((cycles == 0U) || (completed < cycles))
+  {
+    for (i = 0U; i < 4U; i++)
+    {
+      status = TransducerArray_PlayWithAmplitude(
+          sequence[i], configs[i].frequency_hz,
+          configs[i].duration_ms - TRANSDUCER_SOFT_STOP_MS,
+          configs[i].amplitude);
+      if (status != HAL_OK)
+      {
+        TransducerArray_StopAll();
+        return status;
+      }
+
+      while (TransducerArray_IsPlaying(sequence[i]))
+      {
+        HAL_Delay(1U);
+      }
+      /* Playback state clears before the soft-stop tail finishes. */
+      HAL_Delay(TRANSDUCER_SOFT_STOP_MS + 1U);
+    }
+    if (cycles != 0U)
+    {
+      completed++;
+    }
+  }
+  return HAL_OK;
+}
+
 void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
 {
   /* Include unused physical pins on the last chip and always send them zero. */
