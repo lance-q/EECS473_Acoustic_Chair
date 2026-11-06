@@ -3,3 +3,10 @@
 
 # Ignore VS Code settings
 .vscode/
+
+# Ignore pycache
+AcousticChair2/laptop_interface/__pycache__/
+
+outputs/
+*.json
+*.csv
