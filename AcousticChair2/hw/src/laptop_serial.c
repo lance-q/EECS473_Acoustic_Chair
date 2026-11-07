@@ -5,8 +5,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define RX_CAPACITY 256U
-#define LINE_CAPACITY 128U
+#define RX_CAPACITY 1024U
+/* A packed/base64 256-sample PCM packet plus metadata remains below 640 bytes. */
+#define LINE_CAPACITY 640U
 
 static volatile uint8_t rx_buffer[RX_CAPACITY];
 static volatile uint32_t rx_head;

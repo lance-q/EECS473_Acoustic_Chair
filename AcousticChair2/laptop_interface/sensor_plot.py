@@ -42,6 +42,12 @@ class SensorPanel(QGroupBox):
         self.refresh.timeout.connect(self.render)
         self.refresh.start()
 
+    def shutdown(self):
+        """Stop rendering and dispose of the plot before QApplication exits."""
+        self.refresh.stop()
+        self.plot.close()
+        self.plot.deleteLater()
+
     def reset(self):
         self.history.clear()
         self.started = time.monotonic()

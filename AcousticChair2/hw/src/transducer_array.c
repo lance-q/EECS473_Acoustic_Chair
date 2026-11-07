@@ -63,6 +63,25 @@ static bool initialized;
 static volatile bool stop_timer_after_transfer;
 static volatile uint32_t underrun_count;
 
+/* Main is the single producer; the timer ISR is the single consumer. Publish
+ * head only after copying a complete packet, so an ISR never sees partial data. */
+static struct
+{
+  uint16_t samples[TRANSDUCER_DEBUG_PCM ? TRANSDUCER_PCM_CAPACITY : 1U];
+  volatile uint32_t head, tail, session, next_sequence, underruns;
+  volatile TransducerPcmState state;
+  TransducerChannel channel;
+  uint16_t last_sample;
+  bool end_received;
+} pcm;
+
+/* An occupied PCM channel cannot be overwritten by a normal DDS request. */
+static bool TransducerArray_PcmOwns(TransducerChannel channel)
+{
+  return (pcm.state != TRANSDUCER_PCM_IDLE) && (pcm.channel == channel);
+}
+
+
 /* Check that frequency and amplitude are within the supported range. */
 static bool TransducerArray_ConfigIsValid(const TransducerPlayConfig *config)
 {
@@ -156,6 +175,14 @@ static void TransducerArray_SetGain(volatile TransducerChannelState *channel,
  */
 static void TransducerArray_ReleaseChannel(volatile TransducerChannelState *channel)
 {
+  if ((pcm.state != TRANSDUCER_PCM_IDLE) && (channel == &channels[pcm.channel]))
+  {
+    pcm.head = pcm.tail; /* Discard queued audio on any explicit stop. */
+    /* A stop before the first attack tick has no tail to render. Otherwise
+     * the inactive zero-gain channel would never enter the PCM ISR branch. */
+    if (channel->gain == 0U) pcm.state = TRANSDUCER_PCM_IDLE;
+    else if (pcm.state != TRANSDUCER_PCM_UNDERRUN) pcm.state = TRANSDUCER_PCM_STOPPING;
+  }
   if (!channel->active) return;
   channel->active = false;
   channel->samples_remaining = 0U;
@@ -257,6 +284,8 @@ HAL_StatusTypeDef TransducerArray_Init(I2C_HandleTypeDef *hi2c,
   underrun_count = 0U;
 
   initialized = false;
+  pcm.state = TRANSDUCER_PCM_IDLE;
+  pcm.head = pcm.tail = pcm.session = pcm.next_sequence = pcm.underruns = 0U;
 #if TRANSDUCER_DAC_COUNT > 1U
   frame_busy = false;
   transfer_dac = 0U;
@@ -296,7 +325,7 @@ HAL_StatusTypeDef TransducerArray_PlayWithAmplitude(TransducerChannel channel,
   uint32_t interrupt_state;
 
   if (!initialized || (channel >= TRANSDUCER_CHANNEL_COUNT) ||
-      !TransducerArray_ConfigIsValid(&config))
+      !TransducerArray_ConfigIsValid(&config) || TransducerArray_PcmOwns(channel))
   {
     return HAL_ERROR;
   }
@@ -328,7 +357,7 @@ HAL_StatusTypeDef TransducerArray_PlayAmplitudeRamp(TransducerChannel channel,
   uint32_t interrupt_state;
 
   if (!initialized || ((uint32_t)channel >= TRANSDUCER_CHANNEL_COUNT) ||
-      !TransducerArray_ConfigIsValid(&config) || (duration_ms == 0U) ||
+      !TransducerArray_ConfigIsValid(&config) || TransducerArray_PcmOwns(channel) || (duration_ms == 0U) ||
       (end_amplitude > TRANSDUCER_MAX_AMPLITUDE_CODE))
   {
     return HAL_ERROR;
@@ -366,7 +395,7 @@ HAL_StatusTypeDef TransducerArray_PlayTogether(
   for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
   {
     if (((channel_mask & (1U << channel)) != 0U) &&
-        !TransducerArray_ConfigIsValid(&configs[channel]))
+        (!TransducerArray_ConfigIsValid(&configs[channel]) || TransducerArray_PcmOwns(channel)))
     {
       return HAL_ERROR;
     }
@@ -404,7 +433,7 @@ HAL_StatusTypeDef TransducerArray_PlayOnly(
 
   for (channel = 0U; channel < TRANSDUCER_CHANNEL_COUNT; channel++)
     if (((channel_mask & (1UL << channel)) != 0U) &&
-        !TransducerArray_ConfigIsValid(&configs[channel])) return HAL_ERROR;
+        (!TransducerArray_ConfigIsValid(&configs[channel]) || TransducerArray_PcmOwns(channel))) return HAL_ERROR;
 
   interrupt_state = __get_PRIMASK();
   __disable_irq();
@@ -535,6 +564,97 @@ HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[4],
   return HAL_OK;
 }
 
+
+/* See transducer_array.h for PCM API arguments, returns and ownership rules. */
+HAL_StatusTypeDef TransducerArray_PcmOpen(TransducerChannel channel, uint32_t session,
+                                         uint32_t sample_rate)
+{
+  if (!TRANSDUCER_DEBUG_PCM || !initialized || (channel >= TRANSDUCER_COUNT) ||
+      (session == 0U) || (sample_rate != TRANSDUCER_SAMPLE_RATE_HZ)) return HAL_ERROR;
+  if ((pcm.state != TRANSDUCER_PCM_IDLE) || channels[channel].active ||
+      (channels[channel].gain != 0U)) return HAL_BUSY;
+  pcm.channel = channel;
+  pcm.head = pcm.tail = pcm.next_sequence = pcm.underruns = 0U;
+  pcm.session = session;
+  pcm.last_sample = DAC_MID_SCALE;
+  pcm.end_received = false;
+  pcm.state = TRANSDUCER_PCM_READY;
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef TransducerArray_PcmPush(uint32_t session, uint32_t sequence,
+                                         const uint16_t *samples, uint32_t count)
+{
+  if (!TRANSDUCER_DEBUG_PCM || (samples == NULL) || (count == 0U) ||
+      (count > TRANSDUCER_PCM_BLOCK_SAMPLES) || (session != pcm.session) ||
+      (sequence != pcm.next_sequence) ||
+      pcm.end_received ||
+      ((pcm.state != TRANSDUCER_PCM_READY) && (pcm.state != TRANSDUCER_PCM_RUNNING)) ||
+      (count > TRANSDUCER_PCM_CAPACITY - (pcm.head - pcm.tail))) return HAL_ERROR;
+  for (uint32_t i = 0U; i < count; i++)
+    if ((samples[i] < DAC_MID_SCALE - TRANSDUCER_DEFAULT_AMPLITUDE) ||
+        (samples[i] > DAC_MID_SCALE + TRANSDUCER_DEFAULT_AMPLITUDE)) return HAL_ERROR;
+  uint32_t head = pcm.head;
+  for (uint32_t i = 0U; i < count; i++)
+    pcm.samples[(head + i) % TRANSDUCER_PCM_CAPACITY] = samples[i];
+  uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  /* An ISR may have detected starvation while main copied the packet. */
+  bool valid = (pcm.state == TRANSDUCER_PCM_READY) || (pcm.state == TRANSDUCER_PCM_RUNNING);
+  if (valid)
+  {
+    pcm.head = head + count;
+    pcm.next_sequence++;
+  }
+  if (mask == 0U) __enable_irq();
+  return valid ? HAL_OK : HAL_ERROR;
+}
+
+HAL_StatusTypeDef TransducerArray_PcmStart(uint32_t session)
+{
+  if (!TRANSDUCER_DEBUG_PCM || (session != pcm.session) ||
+      (pcm.state != TRANSDUCER_PCM_READY) || (pcm.head == pcm.tail)) return HAL_ERROR;
+  uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  channels[pcm.channel] = (TransducerChannelState){0};
+  channels[pcm.channel].active = true;
+  channels[pcm.channel].continuous = true;
+  TransducerArray_SetGain(&channels[pcm.channel], SOFT_GAIN_FULL, SOFT_START_SAMPLES);
+  pcm.state = pcm.end_received ? TRANSDUCER_PCM_DRAINING : TRANSDUCER_PCM_RUNNING;
+  stop_timer_after_transfer = false;
+  if (mask == 0U) __enable_irq();
+  HAL_StatusTypeDef result = TransducerArray_StartTimer();
+  if (result != HAL_OK) TransducerArray_Stop(pcm.channel);
+  return result;
+}
+
+HAL_StatusTypeDef TransducerArray_PcmEnd(uint32_t session)
+{
+  if ((session != pcm.session) || ((pcm.state != TRANSDUCER_PCM_RUNNING) &&
+      (pcm.state != TRANSDUCER_PCM_READY))) return HAL_ERROR;
+  pcm.end_received = true;
+  if (pcm.state == TRANSDUCER_PCM_RUNNING) pcm.state = TRANSDUCER_PCM_DRAINING;
+  return HAL_OK;
+}
+
+void TransducerArray_PcmStatus(TransducerPcmStatus *status)
+{
+  if (status == NULL) return;
+  uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  *status = (TransducerPcmStatus){pcm.session, pcm.next_sequence,
+      TRANSDUCER_PCM_CAPACITY - (pcm.head - pcm.tail), pcm.underruns,
+      underrun_count, pcm.state};
+  if (mask == 0U) __enable_irq();
+}
+
+HAL_StatusTypeDef TransducerArray_PcmStop(uint32_t session)
+{
+  if (!TRANSDUCER_DEBUG_PCM || (session != pcm.session)) return HAL_ERROR;
+  if (pcm.state != TRANSDUCER_PCM_IDLE) TransducerArray_Stop(pcm.channel);
+  return HAL_OK;
+}
+
 void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
 {
   /* Include unused physical pins on the last chip and always send them zero. */
@@ -562,6 +682,35 @@ void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
   {
     if (channels[channel].active || (channels[channel].gain != 0U))
     {
+      if (TransducerArray_PcmOwns(channel))
+      {
+        if (channels[channel].active)
+        {
+          if (pcm.tail != pcm.head)
+          {
+            pcm.last_sample = pcm.samples[pcm.tail % TRANSDUCER_PCM_CAPACITY];
+            pcm.tail++;
+          }
+          else
+          {
+            if (pcm.state != TRANSDUCER_PCM_DRAINING)
+            {
+              pcm.underruns++;
+              pcm.state = TRANSDUCER_PCM_UNDERRUN;
+            }
+            TransducerArray_ReleaseChannel(&channels[channel]);
+          }
+        }
+        TransducerArray_AdvanceEnvelope(&channels[channel]);
+        /* Direct received codes: no lookup table, GetSample(), or phase update.
+         * The envelope only affects attack/release; full gain is bit-exact PCM. */
+        samples[channel] = (uint16_t)(((uint32_t)pcm.last_sample *
+                                      channels[channel].gain) / SOFT_GAIN_FULL);
+        if (!channels[channel].active && (channels[channel].gain == 0U))
+          pcm.state = TRANSDUCER_PCM_IDLE;
+        any_active = true;
+        continue;
+      }
       if (channels[channel].active && (channels[channel].ramp_intervals != 0U))
       {
         int32_t delta = (int32_t)channels[channel].ramp_end_amplitude -

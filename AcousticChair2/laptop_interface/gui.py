@@ -12,6 +12,7 @@ from .sensor_plot import SensorPanel
 from .serial_comm import SerialWorker, available_ports
 from .simulation import Simulator
 from .transducer_control import ZonePanel
+from .debug_audio_panel import DebugAudioPanel
 
 
 class MainWindow(QMainWindow):
@@ -22,10 +23,12 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.online = False
         self.device_info = None
+        self.pcm_capabilities = None
         self.command_error = ""
         self.frequency_min = frequency_min
         self.frequency_max = frequency_max
         self.closing = False
+        self.shutdown_complete = False
         self.recorder = Recorder()
         self.exported_count = 0
         self.simulator = Simulator(self)
@@ -92,6 +95,11 @@ class MainWindow(QMainWindow):
         self.command_status.setWordWrap(True)
         controls_layout.addWidget(self.command_status)
         layout.addWidget(self.controls)
+        self.debug_audio = DebugAudioPanel(self)
+        self.debug_audio.play_requested.connect(self.start_debug_audio)
+        self.debug_audio.stop_requested.connect(self.stop_debug_audio)
+        self.debug_audio.changed.connect(self.update_controls)
+        layout.addWidget(self.debug_audio)
         self.sensors = SensorPanel()
         self.sensors.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.sensors.setMinimumHeight(200)
@@ -137,6 +145,20 @@ class MainWindow(QMainWindow):
 
     def device_message(self, line):
         if not self.online:
+            return
+        if line.startswith("PCM_INFO,"):
+            try:
+                fields = line.split(",")
+                if len(fields) != 4:
+                    raise ValueError("Invalid PCM capabilities")
+                enabled, capacity, block = map(int, fields[1:])
+                if enabled == 1 and 1 <= block <= 256 and block <= capacity <= 8192:
+                    self.pcm_capabilities = (capacity, block)
+                else:
+                    self.pcm_capabilities = None
+            except ValueError:
+                self.pcm_capabilities = None
+            self.update_controls()
             return
         if line.startswith("INFO,"):
             try:
@@ -196,10 +218,32 @@ class MainWindow(QMainWindow):
         self.controls.setEnabled(self.online and
                                  (self.simulation.isChecked() or self.device_info is not None))
         self.record_button.setEnabled(self.online or self.recorder.active)
+        ready = self.online and not self.simulation.isChecked()
+        self.debug_audio.set_connection(self.device_info if ready else None,
+                                        self.pcm_capabilities if ready else None)
+        for panel in self.zones:
+            panel.setEnabled(panel.zone != self.debug_audio.active_channel)
+        self.start_all_button.setEnabled(not self.debug_audio.busy)
+
+    def start_debug_audio(self, request):
+        if not self.worker or not self.online or self.device_info is None:
+            self.debug_audio.set_stream_state("Connect before playing debug audio", False, request.channel)
+            return
+        self.zones[request.channel - 1].cancel_pending_settings()
+        self.worker.play_audio(request)
+
+    def stop_debug_audio(self):
+        if self.worker:
+            self.worker.stop_audio()
+
+    def debug_audio_state(self, message, active, channel):
+        self.debug_audio.set_stream_state(message, active, channel)
+        if not active and self.online and self.worker:
+            self.worker.send(["GET_STATUS"])
 
     def toggle_connection(self):
         if self.worker is not None or self.online:
-            self.disconnect()
+            self.disconnect_device()
             return
         self.sensors.reset()
         self.device_info = None
@@ -220,6 +264,7 @@ class MainWindow(QMainWindow):
             self.worker.connected.connect(self.serial_connected)
             self.worker.problem.connect(self.connection_status.setText)
             self.worker.message.connect(self.device_message)
+            self.worker.audio_state.connect(self.debug_audio_state)
             self.worker.finished.connect(self.serial_finished)
             self.worker.start()
         self.update_controls()
@@ -231,13 +276,14 @@ class MainWindow(QMainWindow):
             self.update_controls()
             # Reconnection never restarts actuators automatically.
             self.handshake_timer.start()
-            self.send_commands(["STOP_ALL", "INFO", "GET_STATUS"])
+            self.send_commands(["STOP_ALL", "INFO", "GET_STATUS", "PCM_INFO"])
 
-    def disconnect(self):
+    def disconnect_device(self):
         self.handshake_timer.stop()
         self.simulator.stop()
         self.online = False
         self.device_info = None
+        self.pcm_capabilities = None
         self.recorder.active = False
         self.record_button.setText("Start recording")
         self.sensors.reset()
@@ -252,16 +298,19 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def serial_finished(self):
+        if self.shutdown_complete:
+            return
         worker = self.worker
         self.worker = None
         message = self.connection_status.text()
-        self.disconnect()
+        self.disconnect_device()
         if message.startswith("Serial connection ended") or message.startswith("Command queue"):
             self.connection_status.setText(message)
         if worker:
+            worker.wait()
             worker.deleteLater()
         if self.closing:
-            self.close()
+            QTimer.singleShot(0, self.close)
 
     def send_commands(self, commands):
         if not self.online:
@@ -332,7 +381,32 @@ class MainWindow(QMainWindow):
         self.exported_count = self.recorder.count
         return True
 
+    def shutdown(self):
+        """Finish conversion/serial threads and callbacks before Qt teardown."""
+        if self.shutdown_complete:
+            return
+        self.shutdown_complete = True
+        self.closing = True
+        self.online = False
+        self.debug_audio.shutdown()
+        self.record_timer.stop()
+        self.handshake_timer.stop()
+        self.simulator.stop()
+        for panel in self.zones:
+            panel.cancel_pending_settings()
+        if self.worker:
+            self.worker.stop()
+            self.worker.wait()
+            self.worker.deleteLater()
+            self.worker = None
+        self.sensors.shutdown()
+        self.recorder.active = False
+        self.recorder.close()
+
     def closeEvent(self, event):
+        if self.shutdown_complete:
+            event.accept()
+            return
         if not self.closing and self.recorder.count > self.exported_count:
             result = QMessageBox.question(
                 self, "Unexported recording", "Export recorded samples before closing?",
@@ -345,9 +419,10 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         self.closing = True
-        self.disconnect()
+        self.debug_audio.shutdown()
+        self.disconnect_device()
         if self.worker:
             event.ignore()
             return
-        self.recorder.close()
+        self.shutdown()
         event.accept()
