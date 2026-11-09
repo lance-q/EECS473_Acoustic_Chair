@@ -15,8 +15,8 @@ extern "C" {
 #define HX710_ATM_PRESSURE_PA 101325.0f
 
 // Hysteresis Inflation Control Thresholds
-#define TARGET_PRESSURE_KPA     0.5f   // Stop inflating when pressure reaches this
-#define REINFLATE_PRESSURE_KPA  0.1f   // Start inflating again when pressure drops to this
+#define TARGET_PRESSURE_KPA     1.0f   // Stop inflating when pressure reaches this
+#define REINFLATE_PRESSURE_KPA  0.8f   // Start inflating again when pressure drops to this
 
 typedef struct {
     int32_t raw_adc;
@@ -30,8 +30,10 @@ bool AirSensor_ReadRaw(int32_t *result);
 bool AirSensor_Process(AirSensorData_t *data);
 
 // Solenoid Control Functions
-void Solenoid_Open(void);
-void Solenoid_Close(void);
+void InflateValve_Open(void);
+void InflateValve_Close(void);
+void DeflateValve_Open(void);
+void DeflateValve_Close(void);
 
 #ifdef __cplusplus
 }

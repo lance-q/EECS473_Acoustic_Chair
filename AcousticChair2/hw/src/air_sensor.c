@@ -17,15 +17,24 @@ static void DWT_Init(void) {
 void AirSensor_Init(void) {
     DWT_Init();
     HAL_GPIO_WritePin(HX710_CLK_GPIO_Port, HX710_CLK_Pin, GPIO_PIN_RESET);
-    Solenoid_Close(); // Ensure valve is closed at startup
+    InflateValve_Close(); // Ensure valve is closed at startup
+    DeflateValve_Close();
 }
 
-void Solenoid_Open(void) {
+void InflateValve_Open(void) {
     HAL_GPIO_WritePin(VALVE_CTRL_GPIO_Port, VALVE_CTRL_Pin, GPIO_PIN_SET);
 }
 
-void Solenoid_Close(void) {
+void InflateValve_Close(void) {
     HAL_GPIO_WritePin(VALVE_CTRL_GPIO_Port, VALVE_CTRL_Pin, GPIO_PIN_RESET);
+}
+
+void DeflateValve_Open(void){
+    HAL_GPIO_WritePin(DEFLATE_VALVE_CTRL_GPIO_Port, DEFLATE_VALVE_CTRL_Pin, GPIO_PIN_SET);
+}
+
+void DeflateValve_Close(void) {
+    HAL_GPIO_WritePin(DEFLATE_VALVE_CTRL_GPIO_Port, DEFLATE_VALVE_CTRL_Pin, GPIO_PIN_RESET);
 }
 
 bool AirSensor_ReadRaw(int32_t *result) {
