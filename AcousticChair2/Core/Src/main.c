@@ -130,6 +130,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
     /* Handle commands in main; existing timer/DMA callbacks generate samples. */
     LaptopSerial_Poll();
+    Respiration_Poll();
   }
   /* USER CODE END 3 */
 }

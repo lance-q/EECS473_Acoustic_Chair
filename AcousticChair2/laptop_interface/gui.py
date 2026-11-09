@@ -4,7 +4,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
     QComboBox, QPushButton, QCheckBox, QLabel, QFileDialog, QMessageBox,
-    QScrollArea, QSizePolicy,
+    QScrollArea, QSizePolicy, QTabWidget, QSpinBox,
 )
 from .protocol import parse_device_info, parse_device_state, start_all
 from .recording import Recorder
@@ -12,7 +12,7 @@ from .sensor_plot import SensorPanel
 from .serial_comm import SerialWorker, available_ports
 from .simulation import Simulator
 from .transducer_control import ZonePanel
-from .debug_audio_panel import DebugAudioPanel
+from .tone_panel import TonePanel
 
 
 class MainWindow(QMainWindow):
@@ -79,7 +79,7 @@ class MainWindow(QMainWindow):
         self.zone_grid = QGridLayout()
         self.zone_grid.setVerticalSpacing(4)
         self.zones = []
-        self.configure_zones(4, frequency_min, frequency_max)
+        self.configure_zones(3, frequency_min, frequency_max)
         controls_layout.addLayout(self.zone_grid)
         buttons = QHBoxLayout()
         self.start_all_button = QPushButton("Start all enabled zones")
@@ -94,12 +94,37 @@ class MainWindow(QMainWindow):
         self.command_status = QLabel("Connect to read the device's transducer count and limits.")
         self.command_status.setWordWrap(True)
         controls_layout.addWidget(self.command_status)
-        layout.addWidget(self.controls)
-        self.debug_audio = DebugAudioPanel(self)
-        self.debug_audio.play_requested.connect(self.start_debug_audio)
-        self.debug_audio.stop_requested.connect(self.stop_debug_audio)
-        self.debug_audio.changed.connect(self.update_controls)
-        layout.addWidget(self.debug_audio)
+        self.pages = QTabWidget()
+        self.pages.addTab(self.controls, "Manual control")
+        self.respiration = QWidget()
+        grid = QGridLayout(self.respiration)
+        grid.addWidget(QLabel("A -> B -> C -> B -> A; updates apply at next zone"), 0, 0, 1, 4)
+        self.respiration_fields = []
+        for col, label in enumerate(("Zone", "Frequency (Hz)", "Amplitude (%)", "Duration (ms)")):
+            grid.addWidget(QLabel(label), 1, col)
+        for row, name in enumerate("ABC", 2):
+            grid.addWidget(QLabel(name), row, 0)
+            fields = []
+            for col, (low, high, value) in enumerate(((frequency_min, frequency_max, 50), (0, 100, 0), (101, 600000, 2000)), 1):
+                field = QSpinBox()
+                field.setRange(low, high)
+                field.setValue(value)
+                grid.addWidget(field, row, col)
+                fields.append(field)
+            self.respiration_fields.append(fields)
+        start = QPushButton("Start / Apply parameters")
+        start.clicked.connect(self.start_respiration)
+        grid.addWidget(start, 6, 1, 1, 2)
+        stop = QPushButton("Stop loop")
+        stop.clicked.connect(lambda: self.send_commands(["STOP_ALL"]))
+        grid.addWidget(stop, 6, 3)
+        self.pages.addTab(self.respiration, "Respiration loop")
+        layout.addWidget(self.pages)
+        self.tone = TonePanel(self)
+        self.tone.play_requested.connect(self.start_tone)
+        self.tone.stop_requested.connect(self.stop_tone)
+        self.tone.changed.connect(self.update_controls)
+        layout.addWidget(self.tone)
         self.sensors = SensorPanel()
         self.sensors.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
         self.sensors.setMinimumHeight(200)
@@ -219,25 +244,34 @@ class MainWindow(QMainWindow):
                                  (self.simulation.isChecked() or self.device_info is not None))
         self.record_button.setEnabled(self.online or self.recorder.active)
         ready = self.online and not self.simulation.isChecked()
-        self.debug_audio.set_connection(self.device_info if ready else None,
+        self.tone.set_connection(self.device_info if ready else None,
                                         self.pcm_capabilities if ready else None)
         for panel in self.zones:
-            panel.setEnabled(panel.zone != self.debug_audio.active_channel)
-        self.start_all_button.setEnabled(not self.debug_audio.busy)
+            panel.setEnabled(panel.zone != self.tone.active_channel)
+        self.start_all_button.setEnabled(not self.tone.busy)
+        self.respiration.setEnabled(ready and self.device_info is not None and len(self.zones) >= 3 and not self.tone.busy)
+        if self.device_info:
+            for fields in self.respiration_fields:
+                fields[0].setMaximum(min(self.frequency_max, self.device_info.max_frequency_hz))
 
-    def start_debug_audio(self, request):
+    def start_respiration(self):
+        for zone in self.zones:
+            zone.cancel_pending_settings()
+        self.send_commands(["RESP_START," + ",".join(str(f.value()) for row in self.respiration_fields for f in row)])
+
+    def start_tone(self, request):
         if not self.worker or not self.online or self.device_info is None:
-            self.debug_audio.set_stream_state("Connect before playing debug audio", False, request.channel)
+            self.tone.set_stream_state("Connect before playing debug audio", False, request.channel)
             return
         self.zones[request.channel - 1].cancel_pending_settings()
         self.worker.play_audio(request)
 
-    def stop_debug_audio(self):
+    def stop_tone(self):
         if self.worker:
             self.worker.stop_audio()
 
-    def debug_audio_state(self, message, active, channel):
-        self.debug_audio.set_stream_state(message, active, channel)
+    def tone_state(self, message, active, channel):
+        self.tone.set_stream_state(message, active, channel)
         if not active and self.online and self.worker:
             self.worker.send(["GET_STATUS"])
 
@@ -249,7 +283,7 @@ class MainWindow(QMainWindow):
         self.device_info = None
         self.command_error = ""
         if self.simulation.isChecked():
-            self.configure_zones(4, self.frequency_min, self.frequency_max)
+            self.configure_zones(3, self.frequency_min, self.frequency_max)
             self.online = True
             self.connection_status.setText("SIMULATION · synthetic sensor data; no hardware connected")
             self.simulator.start()
@@ -264,7 +298,7 @@ class MainWindow(QMainWindow):
             self.worker.connected.connect(self.serial_connected)
             self.worker.problem.connect(self.connection_status.setText)
             self.worker.message.connect(self.device_message)
-            self.worker.audio_state.connect(self.debug_audio_state)
+            self.worker.audio_state.connect(self.tone_state)
             self.worker.finished.connect(self.serial_finished)
             self.worker.start()
         self.update_controls()
@@ -388,7 +422,6 @@ class MainWindow(QMainWindow):
         self.shutdown_complete = True
         self.closing = True
         self.online = False
-        self.debug_audio.shutdown()
         self.record_timer.stop()
         self.handshake_timer.stop()
         self.simulator.stop()
@@ -419,7 +452,6 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
         self.closing = True
-        self.debug_audio.shutdown()
         self.disconnect_device()
         if self.worker:
             event.ignore()

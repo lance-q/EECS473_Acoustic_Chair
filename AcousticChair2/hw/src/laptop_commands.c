@@ -173,6 +173,7 @@ static void ExecutePcm(char **fields, size_t count, char *reply, size_t size)
   if ((count == 4U) && (strcmp(fields[0], "PCM_OPEN") == 0))
   {
     if ((numbers[1] == 0U) || (numbers[1] > TRANSDUCER_COUNT)) return;
+    Respiration_Stop();
     result = TransducerArray_PcmOpen(numbers[1] - 1U, numbers[0], numbers[2]);
     if (result == HAL_BUSY)
     {
@@ -205,8 +206,8 @@ static void ExecutePcm(char **fields, size_t count, char *reply, size_t size)
  * See laptop_commands.h for purpose, arguments, and return value. */
 void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
 {
-  char *fields[TRANSDUCER_COUNT + 5U];
-  uint32_t values[TRANSDUCER_COUNT + 4U];
+  char *fields[17];
+  uint32_t values[16];
   size_t count;
   uint32_t channel;
   HAL_StatusTypeDef result = HAL_ERROR;
@@ -243,7 +244,7 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
   }
   if ((count == 1U) && (strcmp(fields[0], "STOP_ALL") == 0))
   {
-    TransducerArray_StopAll();
+    Respiration_Stop();
     snprintf(reply, reply_size, "OK\n");
     return;
   }
@@ -251,6 +252,19 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
   for (size_t i = 1U; i < count; i++)
     if (!ParseUnsigned(fields[i], &values[i - 1U])) return;
 
+  if ((count == 10U) && (strcmp(fields[0], "RESP_START") == 0))
+  {
+    TransducerPlayConfig configs[3];
+    for (uint32_t i = 0; i < 3; i++) {
+      if (values[i * 3 + 1] > 100U) return;
+      configs[i].frequency_hz = values[i * 3];
+      configs[i].amplitude = (uint16_t)((values[i * 3 + 1] * TRANSDUCER_DEFAULT_AMPLITUDE + 50U) / 100U);
+      configs[i].duration_ms = values[i * 3 + 2];
+    }
+    result = respiration_loop(configs, 0);
+    snprintf(reply, reply_size, result == HAL_OK ? "OK\n" : "ERR command\n");
+    return;
+  }
   if (strcmp(fields[0], "START_ALL") == 0)
   {
     uint32_t mask = 0U;
@@ -262,6 +276,7 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
       if ((mask & bit) != 0U) return;
       mask |= bit;
     }
+    Respiration_Stop();
     result = TransducerArray_PlayOnly(settings, mask);
   }
   else
@@ -271,9 +286,13 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
     if ((count == 4U) && (strcmp(fields[0], "SET_ZONE") == 0))
       result = SetZone(channel, values[1], values[2]);
     else if ((count == 2U) && (strcmp(fields[0], "START") == 0))
+    {
+      Respiration_Stop();
       result = TransducerArray_PlayTogether(settings, 1UL << channel);
+    }
     else if ((count == 2U) && (strcmp(fields[0], "STOP") == 0))
     {
+      Respiration_Stop();
       TransducerArray_Stop(channel);
       result = HAL_OK;
     }

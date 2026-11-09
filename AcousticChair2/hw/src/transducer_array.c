@@ -502,66 +502,55 @@ bool TransducerArray_IsPlaying(TransducerChannel channel)
 }
 
 /**
- * @brief Run sequential A-D playback using the existing soft gain envelope.
- * @note Validate all four settings before changing outputs. Playback duration
+ * @brief Run repeating A-B-C-B playback (returning to A) using the existing soft gain envelope.
+ * @note Validate all three settings before changing outputs. Playback duration
  *   includes attack in the driver; reserve the release time from each total.
  */
-HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[4],
-                                    uint32_t cycles)
+static TransducerPlayConfig respiration_configs[3];
+static bool respiration_active;
+static uint32_t respiration_cycles, respiration_completed, respiration_zone, respiration_deadline;
+HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[3], uint32_t cycles)
 {
-  const TransducerChannel sequence[4] = {
-    TRANSDUCER_CHANNEL_A, TRANSDUCER_CHANNEL_B,
-    TRANSDUCER_CHANNEL_C, TRANSDUCER_CHANNEL_D
-  };
-  uint32_t completed = 0U;
-  uint32_t i;
-  HAL_StatusTypeDef status;
-
-  if (!initialized || (configs == NULL) || (TRANSDUCER_CHANNEL_COUNT < 4U))
-  {
-    return HAL_ERROR;
-  }
-
-  for (i = 0U; i < 4U; i++)
-  {
+  if (!initialized || configs == NULL || TRANSDUCER_CHANNEL_COUNT < 3U) return HAL_ERROR;
+  for (uint32_t i = 0; i < 3; i++)
     if (!TransducerArray_ConfigIsValid(&configs[i]) ||
-        (configs[i].duration_ms <=
-         TRANSDUCER_SOFT_START_MS + TRANSDUCER_SOFT_STOP_MS))
-    {
-      return HAL_ERROR;
-    }
-  }
-
+        configs[i].duration_ms <= TRANSDUCER_SOFT_START_MS + TRANSDUCER_SOFT_STOP_MS ||
+        configs[i].duration_ms > 600000U) return HAL_ERROR;
+  for (uint32_t i = 0; i < 3; i++) respiration_configs[i] = configs[i];
+  if (respiration_active) return HAL_OK;
   TransducerArray_StopAll();
-  HAL_Delay(TRANSDUCER_SOFT_STOP_MS + 1U);
-
-  while ((cycles == 0U) || (completed < cycles))
-  {
-    for (i = 0U; i < 4U; i++)
-    {
-      status = TransducerArray_PlayWithAmplitude(
-          sequence[i], configs[i].frequency_hz,
-          configs[i].duration_ms - TRANSDUCER_SOFT_STOP_MS,
-          configs[i].amplitude);
-      if (status != HAL_OK)
-      {
-        TransducerArray_StopAll();
-        return status;
-      }
-
-      while (TransducerArray_IsPlaying(sequence[i]))
-      {
-        HAL_Delay(1U);
-      }
-      /* Playback state clears before the soft-stop tail finishes. */
-      HAL_Delay(TRANSDUCER_SOFT_STOP_MS + 1U);
-    }
-    if (cycles != 0U)
-    {
-      completed++;
+  respiration_cycles = cycles;
+  respiration_completed = respiration_zone = 0;
+  respiration_deadline = HAL_GetTick() + TRANSDUCER_SOFT_STOP_MS + 1U;
+  respiration_active = true;
+  return HAL_OK;
+}
+void Respiration_Stop(void)
+{
+  respiration_active = false;
+  TransducerArray_StopAll();
+}
+void Respiration_Poll(void)
+{
+  /* A is shared between successive round trips: A-B-C-B-A-B-C-B-A. */
+  static const uint32_t sequence[] = {0U, 1U, 2U, 1U};
+  if (!respiration_active || (int32_t)(HAL_GetTick() - respiration_deadline) < 0) return;
+  if (respiration_zone == 4U) {
+    respiration_zone = 0;
+    if (respiration_cycles && ++respiration_completed >= respiration_cycles) {
+      Respiration_Stop();
+      return;
     }
   }
-  return HAL_OK;
+  uint32_t channel = sequence[respiration_zone];
+  TransducerPlayConfig *config = &respiration_configs[channel];
+  if (TransducerArray_PlayWithAmplitude(channel, config->frequency_hz,
+      config->duration_ms - TRANSDUCER_SOFT_STOP_MS, config->amplitude) != HAL_OK) {
+    Respiration_Stop();
+    return;
+  }
+  respiration_deadline = HAL_GetTick() + config->duration_ms + 1U;
+  respiration_zone++;
 }
 
 
