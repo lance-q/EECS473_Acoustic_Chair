@@ -53,6 +53,35 @@ void FSR_Init(ADC_HandleTypeDef *hadc)
     peak_detected_flag = 0;
 }
 
+HAL_StatusTypeDef FSR_ReadSample(uint32_t *raw_adc, uint32_t *t_ms)
+{
+    if (fsr_hadc == NULL || raw_adc == NULL || t_ms == NULL)
+    {
+        return HAL_ERROR;
+    }
+
+    *raw_adc = 0;
+    *t_ms = HAL_GetTick();
+
+    HAL_StatusTypeDef status = HAL_ADC_Start(fsr_hadc);
+
+    if (status != HAL_OK)
+    {
+        return status;
+    }
+
+    status = HAL_ADC_PollForConversion(fsr_hadc, 10);
+
+    if (status == HAL_OK)
+    {
+        *raw_adc = HAL_ADC_GetValue(fsr_hadc);
+    }
+
+    HAL_StatusTypeDef stop_status = HAL_ADC_Stop(fsr_hadc);
+
+    return (status == HAL_OK) ? stop_status : status;
+}
+
 static uint32_t FSR_ReadRawADC(void)
 {
     if (fsr_hadc == NULL) return 0;
