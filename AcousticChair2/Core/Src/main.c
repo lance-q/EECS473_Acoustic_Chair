@@ -24,6 +24,7 @@
 #include "air_sensor.h"
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -96,15 +97,11 @@ int main(void)
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   AirSensor_Init();
-  printf("Bladder Inflation Control System Initialized\r\n");
-
-  // Start with valve open to inflate immediately if below target
-  bool is_inflating = true; 
-  Solenoid_Open();
+  AirControl_Init();
   /* USER CODE END 2 */
 
   /* Initialize leds */
-  //BSP_LED_Init(LED_GREEN);
+  BSP_LED_Init(LED_GREEN);
 
   /* USER CODE BEGIN BSP */
   // air_pressure_sensor test code
@@ -116,36 +113,7 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    AirSensorData_t sensor_data;
-
-    if (AirSensor_Process(&sensor_data)) {
-        float current_kpa = sensor_data.gauge_pressure_kpa;
-        int32_t p_val = (int32_t)(current_kpa * 100.0f);
-
-        // Hysteresis Control Logic
-        if (is_inflating && (current_kpa >= TARGET_PRESSURE_KPA)) {
-            Solenoid_Close();
-            is_inflating = false;
-            printf("[VALVE CLOSED] Reached target: %ld.%02ld kPa\r\n", p_val / 100, p_val % 100);
-        } 
-        else if (!is_inflating && (current_kpa <= REINFLATE_PRESSURE_KPA)) {
-            Solenoid_Open();
-            is_inflating = true;
-            printf("[VALVE OPEN] Pressure dropped to: %ld.%02ld kPa. Inflating...\r\n", p_val / 100, p_val % 100);
-        }
-
-        // Telemetry Logging
-        printf("Pressure: %ld.%02ld kPa | Valve: %s\r\n", 
-               p_val / 100, 
-               p_val % 100, 
-               is_inflating ? "OPEN (Inflating)" : "CLOSED");
-    } else {
-        printf("Sensor read timeout! Closing valve for safety...\r\n");
-        Solenoid_Close();
-        is_inflating = false;
-    }
-
-    HAL_Delay(100);
+    AirControl_Update();
 
     /* USER CODE END WHILE */
 
@@ -256,7 +224,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, HX710_CLK_Pin|VALVE_CTRL_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, HX710_CLK_Pin|VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin : HX710_DATA_Pin */
   GPIO_InitStruct.Pin = HX710_DATA_Pin;
@@ -271,12 +239,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
   HAL_GPIO_Init(HX710_CLK_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : VALVE_CTRL_Pin */
-  GPIO_InitStruct.Pin = VALVE_CTRL_Pin;
+  /*Configure GPIO pins : VALVE_CTRL_Pin DEFLATE_VALVE_CTRL_Pin */
+  GPIO_InitStruct.Pin = VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(VALVE_CTRL_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 

@@ -65,6 +65,8 @@ void Error_Handler(void);
 #define HX710_CLK_GPIO_Port GPIOA
 #define VALVE_CTRL_Pin GPIO_PIN_5
 #define VALVE_CTRL_GPIO_Port GPIOA
+#define DEFLATE_VALVE_CTRL_Pin GPIO_PIN_6
+#define DEFLATE_VALVE_CTRL_GPIO_Port GPIOA
 #define SWDIO_Pin GPIO_PIN_13
 #define SWDIO_GPIO_Port GPIOA
 #define SWCLK_Pin GPIO_PIN_14
