@@ -97,15 +97,7 @@ int main(void)
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   AirSensor_Init();
-  printf("Bladder Inflation Control System Initialized\r\n");
-  
-  // Start with valve open to inflate immediately if below target
-  bool is_inflating = true; 
-  InflateValve_Open();
-  DeflateValve_Close();
-
-  float previous_kpa = 0.0f;
-  bool first_reading = true;
+  AirControl_Init();
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -121,59 +113,8 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    AirSensorData_t sensor_data;
-
-    if (AirSensor_Process(&sensor_data)) {
-        float current_kpa = sensor_data.gauge_pressure_kpa;
-        int32_t p_val = (int32_t)(current_kpa * 100.0f);
-
-        if (first_reading) {
-            previous_kpa = current_kpa;
-            first_reading = false;
-        }
-
-        // Calculate absolute change in kPa between this sample and the last
-        float delta_kpa = fabsf(current_kpa - previous_kpa);
-
-        // Only allow state switching if sample-to-sample change is stable (<= 0.05 kPa)
-        if (delta_kpa <= 0.05f) {
-          previous_kpa = current_kpa;
-            if (is_inflating && (current_kpa >= TARGET_PRESSURE_KPA)) {
-                InflateValve_Close();
-                DeflateValve_Open();
-                is_inflating = false;
-                printf("[DEFLATING] Reached target max: %ld.%02ld kPa. Opening deflate valve.\r\n", p_val / 100, p_val % 100);
-            } 
-            else if (!is_inflating && (current_kpa <= REINFLATE_PRESSURE_KPA)) {
-                DeflateValve_Close();
-                InflateValve_Open();
-                is_inflating = true;
-                printf("[INFLATING] Pressure dropped to: %ld.%02ld kPa. Opening inflate valve.\r\n", p_val / 100, p_val % 100);
-            }
-        } else {
-            // Optional telemetry to see when spikes are suppressed
-            printf("[FILTERED] Spike detected (Delta: %ld.%03ld kPa from last valid %.2f kPa). Skipping switch.\r\n", 
-                   (int32_t)(delta_kpa * 1000) / 1000, 
-                   (int32_t)(delta_kpa * 1000) % 1000,
-                  previous_kpa);
-        }
-        
-
-        // Telemetry Logging
-        printf("Pressure: %ld.%02ld kPa | Inflate: %s | Deflate: %s\r\n", 
-               p_val / 100, 
-               p_val % 100, 
-               is_inflating ? "OPEN" : "CLOSED",
-               is_inflating ? "CLOSED" : "OPEN");
-    } else {
-        printf("Sensor read timeout! Closing both valves for safety...\r\n");
-        InflateValve_Close();
-        DeflateValve_Close();
-        is_inflating = true;
-    }
-
-    HAL_Delay(100);
-
+    AirControl_Update();
+    
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -281,15 +222,20 @@ static void MX_GPIO_Init(void)
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, HX710_CLK_Pin|VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, HX710_CLK_Pin|HX710_CLK_2_Pin|VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin
+                          |VALVE_2_CTRL_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin : HX710_DATA_Pin */
-  GPIO_InitStruct.Pin = HX710_DATA_Pin;
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, HX710_CLK_3_Pin|DEFLATE_VALVE_2_CTRL_Pin|VALVE_3_CTRL_Pin|DEFLATE_VALVE_3_CTRL_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : HX710_DATA_Pin HX710_DATA_2_Pin */
+  GPIO_InitStruct.Pin = HX710_DATA_Pin|HX710_DATA_2_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(HX710_DATA_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pin : HX710_CLK_Pin */
   GPIO_InitStruct.Pin = HX710_CLK_Pin;
@@ -298,12 +244,25 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
   HAL_GPIO_Init(HX710_CLK_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : VALVE_CTRL_Pin DEFLATE_VALVE_CTRL_Pin */
-  GPIO_InitStruct.Pin = VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin;
+  /*Configure GPIO pins : HX710_CLK_2_Pin VALVE_CTRL_Pin DEFLATE_VALVE_CTRL_Pin VALVE_2_CTRL_Pin */
+  GPIO_InitStruct.Pin = HX710_CLK_2_Pin|VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin|VALVE_2_CTRL_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : HX710_DATA_3_Pin */
+  GPIO_InitStruct.Pin = HX710_DATA_3_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(HX710_DATA_3_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : HX710_CLK_3_Pin DEFLATE_VALVE_2_CTRL_Pin VALVE_3_CTRL_Pin DEFLATE_VALVE_3_CTRL_Pin */
+  GPIO_InitStruct.Pin = HX710_CLK_3_Pin|DEFLATE_VALVE_2_CTRL_Pin|VALVE_3_CTRL_Pin|DEFLATE_VALVE_3_CTRL_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
