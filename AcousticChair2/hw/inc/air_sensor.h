@@ -1,56 +1,35 @@
-#ifndef INC_AIR_SENSOR_H_
-#define INC_AIR_SENSOR_H_
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
+#ifndef AIR_SENSOR_H
+#define AIR_SENSOR_H
 #include "main.h"
-#include <stdbool.h>
 #include <stdint.h>
 
-// Calibration parameters
-#define HX710_ATM_RAW         1845000L
-#define HX710_COUNTS_PER_PA   710.0f
-#define HX710_ATM_PRESSURE_PA 101325.0f
-
-// Initial experimental settings; tune using closed-valve measurements.
-#define DEFLATE_PULSE_MS          2000U
-#define PRESSURE_SETTLE_MS        100U
-#define PRESSURE_WINDOW_SAMPLES   5U
-#define PRESSURE_STABLE_RANGE_KPA 0.05f
-
-// Require consecutive qualifying measurements for these durations.
+#define AIR_CHANNELS 3U
+#define TARGET_PRESSURE_KPA 1.0f
+#define REINFLATE_PRESSURE_KPA 0.8f
 #define HIGH_PRESSURE_HOLD_MS 200U
-#define LOW_PRESSURE_HOLD_MS  200U
-#define HOLD_SAMPLE_MS        50U
+#define LOW_PRESSURE_HOLD_MS 200U
+#define DEFLATE_PULSE_MS 1000U
+#define PRESSURE_SETTLE_MS 1500U
+#define PRESSURE_WINDOW_SAMPLES 5U
+#define PRESSURE_STABLE_RANGE_KPA 0.05f
+#define SENSOR_TIMEOUT_MS 1000U
+/* Set each offset using its own sensor at atmospheric pressure. */
+#define HX710_ATM_RAW_1 1978776L
+#define HX710_ATM_RAW_2 1845000L
+#define HX710_ATM_RAW_3 1089642L
+#define HX710_COUNTS_PER_PA_1 710.0f
+#define HX710_COUNTS_PER_PA_2 710.0f
+#define HX710_COUNTS_PER_PA_3 710.0f
 
-// Hysteresis Inflation Control Thresholds
-#define TARGET_PRESSURE_KPA     1.0f   // Stop inflating when pressure reaches this
-#define REINFLATE_PRESSURE_KPA  0.84f   // Start inflating again when pressure drops to this
-
+typedef enum { AIR_SETTLE, AIR_MEASURE, AIR_INFLATE, AIR_DEFLATE, AIR_LOW_CONFIRM } AirState;
 typedef struct {
     int32_t raw_adc;
-    float gauge_pressure_pa;
-    float gauge_pressure_kpa;
-    float absolute_pressure_pa;
-} AirSensorData_t;
-
-// Call Update repeatedly; it uses blocking sensor reads and delays.
+    float pressure_kpa;
+    AirState state;
+    uint8_t fault;
+} AirStatus;
+void AirSensor_Init(void);
 void AirControl_Init(void);
 void AirControl_Update(void);
-void AirSensor_Init(void);
-bool AirSensor_ReadRaw(int32_t *result);
-bool AirSensor_Process(AirSensorData_t *data);
-
-// Solenoid Control Functions
-void InflateValve_Open(void);
-void InflateValve_Close(void);
-void DeflateValve_Open(void);
-void DeflateValve_Close(void);
-
-#ifdef __cplusplus
-}
+const AirStatus *AirControl_Status(uint32_t channel);
 #endif
-
-#endif /* INC_AIR_SENSOR_H_ */

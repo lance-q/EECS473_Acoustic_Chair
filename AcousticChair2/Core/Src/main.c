@@ -101,7 +101,7 @@ int main(void)
   /* USER CODE END 2 */
 
   /* Initialize leds */
-  BSP_LED_Init(LED_GREEN);
+  /* PB3 is the second deflate output; do not initialize the LED. */
 
   /* USER CODE BEGIN BSP */
   // air_pressure_sensor test code
@@ -303,3 +303,4 @@ void assert_failed(uint8_t *file, uint32_t line)
   /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
+

@@ -1,212 +1,197 @@
 #include "air_sensor.h"
-
-static inline void delay_us(uint32_t us) {
-    uint32_t start = DWT->CYCCNT;
-    uint32_t ticks = us * (SystemCoreClock / 1000000U);
-    while ((DWT->CYCCNT - start) < ticks);
-}
-
-static void DWT_Init(void) {
-    if (!(CoreDebug->DEMCR & CoreDebug_DEMCR_TRCENA_Msk)) {
-        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    }
-    DWT->CYCCNT = 0;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-}
-
-void AirSensor_Init(void) {
-    DWT_Init();
-    HAL_GPIO_WritePin(HX710_CLK_GPIO_Port, HX710_CLK_Pin, GPIO_PIN_RESET);
-    InflateValve_Close(); // Ensure valve is closed at startup
-    DeflateValve_Close();
-}
-
-void InflateValve_Open(void) {
-    HAL_GPIO_WritePin(VALVE_CTRL_GPIO_Port, VALVE_CTRL_Pin, GPIO_PIN_SET);
-}
-
-void InflateValve_Close(void) {
-    HAL_GPIO_WritePin(VALVE_CTRL_GPIO_Port, VALVE_CTRL_Pin, GPIO_PIN_RESET);
-}
-
-void DeflateValve_Open(void){
-    HAL_GPIO_WritePin(DEFLATE_VALVE_CTRL_GPIO_Port, DEFLATE_VALVE_CTRL_Pin, GPIO_PIN_SET);
-}
-
-void DeflateValve_Close(void) {
-    HAL_GPIO_WritePin(DEFLATE_VALVE_CTRL_GPIO_Port, DEFLATE_VALVE_CTRL_Pin, GPIO_PIN_RESET);
-}
-
-bool AirSensor_ReadRaw(int32_t *result) {
-    uint32_t startTime = HAL_GetTick();
-
-    while (HAL_GPIO_ReadPin(HX710_DATA_GPIO_Port, HX710_DATA_Pin) == GPIO_PIN_SET) {
-        if ((HAL_GetTick() - startTime) > 1000) {
-            return false;
-        }
-    }
-
-    uint32_t value = 0;
-
-    for (int i = 0; i < 24; i++) {
-        HAL_GPIO_WritePin(HX710_CLK_GPIO_Port, HX710_CLK_Pin, GPIO_PIN_SET);
-        delay_us(1);
-
-        value = (value << 1) | (HAL_GPIO_ReadPin(HX710_DATA_GPIO_Port, HX710_DATA_Pin) == GPIO_PIN_SET ? 1 : 0);
-
-        HAL_GPIO_WritePin(HX710_CLK_GPIO_Port, HX710_CLK_Pin, GPIO_PIN_RESET);
-        delay_us(1);
-    }
-
-    HAL_GPIO_WritePin(HX710_CLK_GPIO_Port, HX710_CLK_Pin, GPIO_PIN_SET);
-    delay_us(1);
-    HAL_GPIO_WritePin(HX710_CLK_GPIO_Port, HX710_CLK_Pin, GPIO_PIN_RESET);
-    delay_us(1);
-
-    if (value & 0x800000) {
-        value |= 0xFF000000;
-    }
-
-    *result = (int32_t)value;
-    return true;
-}
-
-bool AirSensor_Process(AirSensorData_t *data) {
-    if (!data) return false;
-
-    if (AirSensor_ReadRaw(&data->raw_adc)) {
-        int32_t deltaADC = data->raw_adc - HX710_ATM_RAW;
-        data->gauge_pressure_pa = (float)deltaADC / HX710_COUNTS_PER_PA;
-        data->gauge_pressure_kpa = data->gauge_pressure_pa / 1000.0f;
-        data->absolute_pressure_pa = HX710_ATM_PRESSURE_PA + data->gauge_pressure_pa;
-        return true;
-    }
-
-    return false;
-}
-
-/* Continuous inflation and pulse/settle deflation controller. */
+#include <stdbool.h>
+#include <string.h>
 #include <stdio.h>
-#include <math.h>
+extern UART_HandleTypeDef huart2;
 
-static bool control_inflating;
-static bool control_recovering;
+typedef struct {
+    GPIO_TypeDef *dp, *cp, *ip, *ep;
+    uint16_t d, c, in, ex;
+    int32_t offset;
+    float scale;
+} Pins;
+static const Pins pins[AIR_CHANNELS] = {
+    {HX710_DATA_GPIO_Port,HX710_CLK_GPIO_Port,VALVE_CTRL_GPIO_Port,DEFLATE_VALVE_CTRL_GPIO_Port,
+     HX710_DATA_Pin,HX710_CLK_Pin,VALVE_CTRL_Pin,DEFLATE_VALVE_CTRL_Pin,HX710_ATM_RAW_1,HX710_COUNTS_PER_PA_1},
+    {HX710_DATA_2_GPIO_Port,HX710_CLK_2_GPIO_Port,VALVE_2_CTRL_GPIO_Port,DEFLATE_VALVE_2_CTRL_GPIO_Port,
+     HX710_DATA_2_Pin,HX710_CLK_2_Pin,VALVE_2_CTRL_Pin,DEFLATE_VALVE_2_CTRL_Pin,HX710_ATM_RAW_2,HX710_COUNTS_PER_PA_2},
+    {HX710_DATA_3_GPIO_Port,HX710_CLK_3_GPIO_Port,VALVE_3_CTRL_GPIO_Port,DEFLATE_VALVE_3_CTRL_GPIO_Port,
+     HX710_DATA_3_Pin,HX710_CLK_3_Pin,VALVE_3_CTRL_Pin,DEFLATE_VALVE_3_CTRL_Pin,HX710_ATM_RAW_3,HX710_COUNTS_PER_PA_3}
+};
+typedef struct {
+    AirStatus status;
+    uint32_t since, last_read, hold_since;
+    bool want_inflate, holding, discard;
+    uint32_t count;
+    float sum, low, high;
+} Channel;
+static Channel channels[AIR_CHANNELS];
 
-static void CloseBoth(void)
+static void delay_us(uint32_t us)
 {
-    InflateValve_Close();
-    DeflateValve_Close();
+    uint32_t start=DWT->CYCCNT;
+    while ((uint32_t)(DWT->CYCCNT-start)<us*(SystemCoreClock/1000000U)) {}
 }
-
-static void LogPressure(float p, const char *state)
+static void close_both(uint32_t i)
 {
-    int32_t milli = (int32_t)(p * 1000.0f);
-    uint32_t mag = (uint32_t)(milli < 0 ? -milli : milli);
-    printf("[%s] %s%lu.%03lu kPa\r\n", state, milli < 0 ? "-" : "",
-           (unsigned long)(mag / 1000U), (unsigned long)(mag % 1000U));
+    HAL_GPIO_WritePin(pins[i].ip,pins[i].in,GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(pins[i].ep,pins[i].ex,GPIO_PIN_RESET);
 }
-
-static bool ReadSettled(float *pressure)
+static void settle(uint32_t i, uint32_t now)
 {
-    CloseBoth();
-    HAL_Delay(PRESSURE_SETTLE_MS);
-    AirSensorData_t data;
-    /* Discard a conversion that may have started during airflow. */
-    if (!AirSensor_Process(&data)) return false;
-    float sum = 0.0f, low = 0.0f, high = 0.0f;
-    for (uint32_t i = 0; i < PRESSURE_WINDOW_SAMPLES; ++i) {
-        HAL_Delay(100U);
-        if (!AirSensor_Process(&data) || !isfinite(data.gauge_pressure_kpa)) return false;
-        float p = data.gauge_pressure_kpa;
-        if (i == 0) low = high = p;
-        if (p < low) low = p;
-        if (p > high) high = p;
-        sum += p;
+    Channel *s=&channels[i];
+    close_both(i);
+    s->status.state=AIR_SETTLE; s->since=now;
+    s->holding=false; s->count=0; s->sum=0;
+    s->discard=true;
+}
+static void inflate(uint32_t i)
+{
+    close_both(i);
+    channels[i].status.state=AIR_INFLATE;
+    channels[i].want_inflate=true;
+    channels[i].holding=false;
+    HAL_GPIO_WritePin(pins[i].ip,pins[i].in,GPIO_PIN_SET);
+}
+static void deflate(uint32_t i,uint32_t now)
+{
+    close_both(i);
+    channels[i].status.state=AIR_DEFLATE;
+    channels[i].since=now;
+    channels[i].want_inflate=false;
+    HAL_GPIO_WritePin(pins[i].ep,pins[i].ex,GPIO_PIN_SET);
+}
+/* Only shift a ready converter; never wait for another channel's sensor. */
+static bool read_ready(uint32_t i,int32_t *raw)
+{
+    const Pins *p=&pins[i];
+    if(HAL_GPIO_ReadPin(p->dp,p->d)!=GPIO_PIN_RESET) return false;
+    uint32_t v=0;
+    uint32_t mask=__get_PRIMASK();
+    __disable_irq();
+    for(uint32_t b=0;b<24;b++) {
+        HAL_GPIO_WritePin(p->cp,p->c,GPIO_PIN_SET); delay_us(1);
+        v=(v<<1)|(HAL_GPIO_ReadPin(p->dp,p->d)==GPIO_PIN_SET);
+        HAL_GPIO_WritePin(p->cp,p->c,GPIO_PIN_RESET); delay_us(1);
     }
-    if (high - low > PRESSURE_STABLE_RANGE_KPA) return false;
-    *pressure = sum / PRESSURE_WINDOW_SAMPLES;
+    HAL_GPIO_WritePin(p->cp,p->c,GPIO_PIN_SET); delay_us(1);
+    HAL_GPIO_WritePin(p->cp,p->c,GPIO_PIN_RESET); delay_us(1);
+    __set_PRIMASK(mask);
+    if(v&0x800000U) v|=0xFF000000U;
+    *raw=(int32_t)v;
     return true;
 }
-
+void AirSensor_Init(void)
+{
+    CoreDebug->DEMCR|=CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT=0; DWT->CTRL|=DWT_CTRL_CYCCNTENA_Msk;
+    for(uint32_t i=0;i<AIR_CHANNELS;i++) {
+        close_both(i);
+        HAL_GPIO_WritePin(pins[i].cp,pins[i].c,GPIO_PIN_RESET);
+    }
+}
 void AirControl_Init(void)
 {
-    CloseBoth();
-    control_inflating = true;
-    control_recovering = false;
-    printf("Air control: continuous inflate / pulse deflate; 0.83 to 1.0 kPa, threshold hold enabled\r\n");
+    memset(channels,0,sizeof(channels));
+    uint32_t now=HAL_GetTick();
+    for(uint32_t i=0;i<AIR_CHANNELS;i++) {
+        channels[i].want_inflate=true;
+        channels[i].last_read=now;
+        settle(i,now);
+    }
 }
-
-
-/* Return 1 when confirmed, 0 on a threshold violation, -1 on read failure.
- * The caller has already obtained the first qualifying measurement.
- * This verifies sampled persistence, not pressure between samples. */
-static int ConfirmThreshold(bool high, float *pressure)
+const AirStatus *AirControl_Status(uint32_t i)
 {
-    uint32_t start = HAL_GetTick();
-    uint32_t duration = high ? HIGH_PRESSURE_HOLD_MS : LOW_PRESSURE_HOLD_MS;
-    do {
-        HAL_Delay(HOLD_SAMPLE_MS);
-        AirSensorData_t data;
-        if (!AirSensor_Process(&data) || !isfinite(data.gauge_pressure_kpa)) return -1;
-        *pressure = data.gauge_pressure_kpa;
-        if (high ? *pressure < TARGET_PRESSURE_KPA : *pressure > REINFLATE_PRESSURE_KPA) return 0;
-    } while ((uint32_t)(HAL_GetTick() - start) < duration);
-    return 1;
+    return i<AIR_CHANNELS ? &channels[i].status : 0;
 }
-
-static void SensorFault(void)
+static void consume(uint32_t i,float p,uint32_t now)
 {
-    CloseBoth();
-    control_recovering = true;
-    printf("[FAULT] Both valves closed; retrying measurement.\r\n");
+    Channel *s=&channels[i];
+    if(s->status.state==AIR_INFLATE) {
+        if(p<TARGET_PRESSURE_KPA) {
+            s->holding=false;
+            HAL_GPIO_WritePin(pins[i].ip,pins[i].in,GPIO_PIN_SET);
+            return;
+        }
+        if(!s->holding) {s->holding=true;s->hold_since=now;}
+        if((uint32_t)(now-s->hold_since)>=HIGH_PRESSURE_HOLD_MS) {
+            s->want_inflate=false; settle(i,now);
+        }
+    } else if(s->status.state==AIR_LOW_CONFIRM) {
+        if(p>REINFLATE_PRESSURE_KPA) {settle(i,now);return;}
+        if((uint32_t)(now-s->hold_since)>=LOW_PRESSURE_HOLD_MS) inflate(i);
+    } else if(s->status.state==AIR_MEASURE) {
+        if(s->discard) {s->discard=false;return;}
+        if(s->count==0) {s->low=p;s->high=p;s->sum=0;}
+        if(p<s->low)s->low=p;
+        if(p>s->high)s->high=p;
+        s->sum+=p;
+        if(++s->count<PRESSURE_WINDOW_SAMPLES)return;
+        float average=s->sum/s->count;
+        s->count=0;
+        if(s->high-s->low>PRESSURE_STABLE_RANGE_KPA)return;
+        if(average<=REINFLATE_PRESSURE_KPA && p<=REINFLATE_PRESSURE_KPA) {
+            s->status.state=AIR_LOW_CONFIRM;s->hold_since=now;
+        } else if(s->want_inflate) {
+            /* Startup/fault recovery observes the high hold while closed. */
+            if(average>=TARGET_PRESSURE_KPA) {
+                s->status.state=AIR_INFLATE;s->holding=false;
+                consume(i,p,now);
+            } else inflate(i);
+        } else deflate(i,now);
+    }
 }
-
 void AirControl_Update(void)
 {
-    float pressure;
-    if (control_recovering || !control_inflating) {
-        if (!ReadSettled(&pressure)) {
-            printf("[HOLD] Both closed; pressure not ready.\r\n");
-            return;
-        }
-        control_recovering = false;
-        LogPressure(pressure, "SETTLED");
-        if (pressure <= REINFLATE_PRESSURE_KPA) {
-            /* Keep both closed while confirming the low threshold. */
-            int result = ConfirmThreshold(false, &pressure);
-            if (result < 0) { SensorFault(); return; }
-            if (result == 0) return;
-            control_inflating = true;
-            LogPressure(pressure, "LOW CONFIRMED / INFLATE");
-        }
-        if (!control_inflating) {
-            InflateValve_Close();
-            DeflateValve_Open();
-            HAL_Delay(DEFLATE_PULSE_MS);
-            DeflateValve_Close();
-            return;
+    uint32_t now=HAL_GetTick();
+    /* Service all valve deadlines before reading any converter. */
+    for(uint32_t i=0;i<AIR_CHANNELS;i++) {
+        Channel *s=&channels[i];
+        if(s->status.state==AIR_DEFLATE && (uint32_t)(now-s->since)>=DEFLATE_PULSE_MS) settle(i,now);
+        if(s->status.state==AIR_SETTLE && (uint32_t)(now-s->since)>=PRESSURE_SETTLE_MS) s->status.state=AIR_MEASURE;
+        if(!s->status.fault && (uint32_t)(now-s->last_read)>=SENSOR_TIMEOUT_MS) {
+            settle(i,now);s->status.fault=1;
         }
     }
-
-    AirSensorData_t data;
-    if (!AirSensor_Process(&data) || !isfinite(data.gauge_pressure_kpa)) {
-        SensorFault();
-        return;
+    for(uint32_t i=0;i<AIR_CHANNELS;i++) {
+        Channel *s=&channels[i];int32_t raw;
+        if(!read_ready(i,&raw))continue;
+        now=HAL_GetTick();s->last_read=now;
+        /* Reject obvious stuck-low and saturated converter words. */
+        if(raw==0 || raw==-1 || raw==8388607 || raw==-8388608) {
+            settle(i,now);s->status.fault=1;continue;
+        }
+        s->status.raw_adc=raw;
+        s->status.pressure_kpa=(raw-pins[i].offset)/(pins[i].scale*1000.0f);
+        if(s->status.fault) {s->status.fault=0;settle(i,now);continue;}
+        consume(i,s->status.pressure_kpa,now);
     }
-    pressure = data.gauge_pressure_kpa;
-    if (pressure >= TARGET_PRESSURE_KPA) {
-        /* Preserve continuous inflation during high-threshold confirmation. */
-        int result = ConfirmThreshold(true, &pressure);
-        if (result < 0) { SensorFault(); return; }
-        if (result == 1) {
-            CloseBoth();
-            control_inflating = false;
-            LogPressure(pressure, "HIGH CONFIRMED / DEFLATE MODE");
-            return;
+    /* Log all channels on one line once per second. */
+    static uint32_t last_log=0;
+    if((uint32_t)(HAL_GetTick()-last_log)>=1000U) {
+        last_log=HAL_GetTick();
+        char msg[256];
+        unsigned used=0;
+        for(uint32_t i=0;i<AIR_CHANNELS;i++) {
+            AirStatus *p=&channels[i].status;
+            int32_t milli=(int32_t)(p->pressure_kpa*1000.0f);
+            uint32_t mag=(uint32_t)(milli<0 ? -milli : milli);
+            /* Report commanded GPIO output levels, not the phase variable. */
+            bool in=(pins[i].ip->ODR & pins[i].in)!=0;
+            bool ex=(pins[i].ep->ODR & pins[i].ex)!=0;
+            const char *state=p->fault ? "FAULT" :
+                (in ? "INFLATE" : (ex ? "DEFLATE" : "CLOSED"));
+            int n=snprintf(msg+used,sizeof(msg)-used,
+                "%sSensor%lu: %s%lu.%03lu kPa %s",
+                i ? " | " : "",(unsigned long)(i+1),milli<0 ? "-" : "",
+                (unsigned long)(mag/1000U),(unsigned long)(mag%1000U),state);
+            if(n<0 || (unsigned)n>=sizeof(msg)-used)return;
+            used+=(unsigned)n;
+        }
+        if(used+2U<sizeof(msg)) {
+            msg[used++]='\r';msg[used++]='\n';
+            /* At 115200 baud, a typical line takes about 10 ms. */
+            HAL_UART_Transmit(&huart2,(uint8_t*)msg,(uint16_t)used,25U);
         }
     }
-    DeflateValve_Close();
-    InflateValve_Open();
-    LogPressure(pressure, "INFLATE OPEN");
-    HAL_Delay(100U);
 }
