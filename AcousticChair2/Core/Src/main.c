@@ -23,6 +23,9 @@
 /* USER CODE BEGIN Includes */
 #include "transducer_array.h"
 #include "laptop_serial.h"
+#include "fsr.h"
+
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -47,9 +50,12 @@ I2C_HandleTypeDef hi2c1;
 DMA_HandleTypeDef hdma_i2c1_tx;
 
 TIM_HandleTypeDef htim6;
+UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-
+FSR_Data_t fsrSensor;
+static uint32_t sample_seq = 0;
+static uint32_t next_sample_ms = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -59,6 +65,7 @@ static void MX_DMA_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_ADC1_Init(void);
+static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 
@@ -102,6 +109,7 @@ int main(void)
   MX_TIM6_Init();
   MX_I2C1_Init();
   MX_ADC1_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
   if (TransducerArray_Init(&hi2c1,
                            &htim6,
@@ -110,7 +118,12 @@ int main(void)
   {
     Error_Handler();
   }
+  if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+      Error_Handler();
+  }
 
+  FSR_Init(&hadc1);
   /* Initialization leaves every output OFF. Only laptop commands start playback. */
   LaptopSerial_Init();
   /* USER CODE END 2 */
@@ -119,9 +132,10 @@ int main(void)
   BSP_LED_Init(LED_GREEN);
 
   /* USER CODE BEGIN BSP */
-
+  
   /* -- Sample board code to switch on leds ---- */
   BSP_LED_On(LED_GREEN);
+  next_sample_ms = HAL_GetTick();
 
   /* USER CODE END BSP */
 
@@ -129,6 +143,53 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+
+        uint32_t now = HAL_GetTick();
+
+    if ((int32_t)(now - next_sample_ms) < 0)
+    {
+        continue;
+    }
+
+    next_sample_ms += 50U;   // 목표: 20 samples/second
+
+    uint32_t raw_adc = 0;
+    uint32_t t_ms = 0;
+
+    HAL_StatusTypeDef adc_status =
+        FSR_ReadSample(&raw_adc, &t_ms);
+
+    char msg[80];
+
+    int n = snprintf(
+        msg,
+        sizeof(msg),
+        "%lu,%lu,%lu,%u\r\n",
+        (unsigned long)sample_seq,
+        (unsigned long)t_ms,
+        (unsigned long)raw_adc,
+        (unsigned int)(adc_status == HAL_OK)
+    );
+
+    sample_seq++;
+
+    if (n > 0 && n < (int)sizeof(msg))
+    {
+        HAL_UART_Transmit(
+            &huart2,
+            (uint8_t *)msg,
+            (uint16_t)n,
+            20
+        );
+    }
+
+    /* 처리 지연이 발생하면 연속으로 몰아서 샘플링하지 않음 */
+    now = HAL_GetTick();
+
+    if ((int32_t)(now - next_sample_ms) >= 0)
+    {
+        next_sample_ms = now + 50U;
+    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -346,6 +407,37 @@ static void MX_DMA_Init(void)
   /* DMA1_Channel6_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Channel6_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel6_IRQn);
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart2.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
 
 }
 
@@ -356,7 +448,6 @@ static void MX_DMA_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
@@ -375,22 +466,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(DAC_LDAC_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : VCP_TX_Pin */
-  GPIO_InitStruct.Pin = VCP_TX_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  GPIO_InitStruct.Alternate = GPIO_AF7_USART2;
-  HAL_GPIO_Init(VCP_TX_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : VCP_RX_Pin */
-  GPIO_InitStruct.Pin = VCP_RX_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  GPIO_InitStruct.Alternate = GPIO_AF3_USART2;
-  HAL_GPIO_Init(VCP_RX_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -414,6 +489,18 @@ void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
   TransducerArray_I2CErrorCallback(hi2c);
 }
 
+uint32_t Read_ADC_Value(void)
+{
+  HAL_ADC_Start(&hadc1);
+  if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK)
+  {
+    uint32_t val = HAL_ADC_GetValue(&hadc1);
+    HAL_ADC_Stop(&hadc1);
+    return val;
+  }
+  HAL_ADC_Stop(&hadc1);
+  return 0;
+}
 /* USER CODE END 4 */
 
 /**
