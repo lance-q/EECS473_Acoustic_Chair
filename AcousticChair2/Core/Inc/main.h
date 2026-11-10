@@ -59,8 +59,6 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define MCO_Pin GPIO_PIN_0
-#define MCO_GPIO_Port GPIOA
 #define DAC_LDAC_Pin GPIO_PIN_1
 #define DAC_LDAC_GPIO_Port GPIOA
 #define VCP_TX_Pin GPIO_PIN_2
