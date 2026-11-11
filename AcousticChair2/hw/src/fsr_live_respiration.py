@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 from scipy import signal
 
 # User settings
-PORT = "COM8"
+PORT = "COM7"
 BAUD = 115200
 DURATION_S = "until_Enter"
 EXPECTED_INTERVAL_MS = 50

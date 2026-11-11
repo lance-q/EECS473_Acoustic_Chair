@@ -54,7 +54,7 @@ TIM_HandleTypeDef htim6;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-FSR_Data_t fsrSensor;
+
 static uint32_t sample_seq = 0;
 static uint32_t next_sample_ms = 0;
 /* USER CODE END PV */
@@ -145,51 +145,22 @@ int main(void)
   while (1)
   {
     /* Service control continuously, independently of the 20 Hz ADC schedule. */
-    LaptopSerial_Poll();
-    Respiration_Poll();
+    
 
-        uint32_t now = HAL_GetTick();
+    // FSR
+    uint32_t now = HAL_GetTick();
 
     if ((int32_t)(now - next_sample_ms) < 0)
     {
         continue;
     }
 
-    next_sample_ms += 50U;   // 목표: 20 samples/second
+    next_sample_ms += 50U;   // Acquire at 20 samples per second.
 
-    uint32_t raw_adc = 0;
-    uint32_t t_ms = 0;
+    FSR_CaptureAndSend(&huart2, sample_seq++);
 
-    HAL_StatusTypeDef adc_status =
-        FSR_ReadSample(&raw_adc, &t_ms);
-
-    char msg[80];
-
-    int n = snprintf(
-        msg,
-        sizeof(msg),
-        "%lu,%lu,%lu,%u\r\n",
-        (unsigned long)sample_seq,
-        (unsigned long)t_ms,
-        (unsigned long)raw_adc,
-        (unsigned int)(adc_status == HAL_OK)
-    );
-
-    sample_seq++;
-
-    if (n > 0 && n < (int)sizeof(msg))
-    {
-        HAL_UART_Transmit(
-            &huart2,
-            (uint8_t *)msg,
-            (uint16_t)n,
-            20
-        );
-    }
-
-    /* 처리 지연이 발생하면 연속으로 몰아서 샘플링하지 않음 */
+    /* Skip catch-up bursts after processing delays. */
     now = HAL_GetTick();
-
     if ((int32_t)(now - next_sample_ms) >= 0)
     {
         next_sample_ms = now + 50U;
@@ -198,6 +169,8 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     /* Timer/DMA callbacks generate waveform samples. */
+    LaptopSerial_Poll();
+    Respiration_Poll();
   }
   /* USER CODE END 3 */
 }
