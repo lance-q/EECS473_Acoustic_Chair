@@ -60,7 +60,7 @@ def main():
         try:
             with serial.Serial(PORT, BAUD, timeout=.1) as port, path.open("w", newline="") as output:
                 writer = csv.writer(output)
-                writer.writerow(FIELDS)
+                writer.writerow(["channel"] + FIELDS)
                 pending = b""
                 port.reset_input_buffer()
                 synchronized = False
@@ -74,7 +74,7 @@ def main():
                             continue
                         try:
                             row = list(map(int, packet.decode("ascii").strip().split(",")))
-                            if len(row) != 11 or row[3] not in (0, 1) or row[6] not in (0, 1) or row[7] not in (0, 1):
+                            if len(row) != 12 or row[0] not in (1, 2) or row[4] not in (0, 1) or row[7] not in (0, 1) or row[8] not in (0, 1):
                                 raise ValueError
                         except (ValueError, UnicodeDecodeError):
                             status["bad"] += 1
@@ -104,75 +104,77 @@ def main():
         except (EOFError, OSError):
             pass
 
-    fig, ax = plt.subplots(figsize=(13, 6))
-    flags = ax.twinx()
-    waveform, = ax.plot([], [], color="tab:blue", label="MCU filtered ADC")
-    points, = ax.plot([], [], "ro", label="Detected peak")
-    breath, = flags.step([], [], where="post", color="tab:red", label="Breath detected (0/1)")
-    motion, = flags.step([], [], where="post", color="tab:green", label="Movement (offset +2)")
-    flags.set(ylim=(-.2, 3.4), yticks=[0, 1, 2, 3], yticklabels=["Breath 0", "Breath 1", "Move 0", "Move 1"])
-    ax.set(xlabel="Stitched board time (s)", ylabel="Filtered ADC counts")
-    ax.grid(alpha=.25)
-    ax.legend(handles=[waveform, points, breath, motion], loc="upper left", fontsize=8)
+    fig, axes = plt.subplots(2, 1, figsize=(13, 9))
+    views = []
+    for channel, ax in enumerate(axes):
+        flags = ax.twinx()
+        waveform, = ax.plot([], [], color="tab:blue", label="Filtered ADC")
+        markers, = ax.plot([], [], "ro", label="Detected peak")
+        breath, = flags.step([], [], where="post", color="tab:red", label="Breath 0/1")
+        motion, = flags.step([], [], where="post", color="tab:green", label="Movement +2")
+        flags.set(ylim=(-.2, 3.4), yticks=[0, 1, 2, 3],
+                  yticklabels=["Breath 0", "Breath 1", "Move 0", "Move 1"])
+        ax.set(xlabel="Board time within each recording epoch (s)", ylabel="ADC counts")
+        ax.legend(handles=[waveform, markers, breath, motion], fontsize=8, loc="upper left")
+        ax.grid(alpha=.25)
+        views.append(dict(ax=ax, waveform=waveform, markers=markers, breath=breath,
+                          motion=motion, rows=deque(), peaks=deque(), previous=None,
+                          origin=None, elapsed=0.0, rate=RollingBreathRate(), bpm=None,
+                          received=time.monotonic(), count=0))
     fig.tight_layout()
     fig.canvas.mpl_connect("key_press_event", lambda event: stop.set() if event.key in ("enter", "return") else None)
     fig.canvas.mpl_connect("close_event", lambda event: stop.set())
     worker = threading.Thread(target=receive, daemon=True)
     worker.start()
     threading.Thread(target=keyboard, daemon=True).start()
-    print(f"Recording {PORT}. Press Enter to stop. Saving to {path}")
-    rows = deque()
-    peaks = deque()
-    previous = None
-    rate_estimator = RollingBreathRate()
-    rate_bpm = None
-    display_time = 0.0
+    print(f"Recording PA0 and PA1 from {PORT}. Enter to stop. CSV: {path}")
     plt.show(block=False)
     try:
         while not stop.is_set():
             for _ in range(10000):
                 try:
-                    row = updates.get_nowait()
+                    packet = updates.get_nowait()
                 except queue.Empty:
                     break
-                broken = False
-                if previous is not None:
-                    dt = row[1] - previous[1]
-                    display_time += dt/1000 if dt > 0 and row[0] > previous[0] else .05
-                    broken = row[0] != previous[0]+1 or not 45 <= dt <= 55 or not previous[3]
-                if broken:
-                    rows.append([display_time, np.nan, np.nan, np.nan])
-                rows.append([display_time, row[4]/1000 if row[3] else np.nan,
-                             row[7] if row[3] else np.nan, row[6]+2 if row[3] else np.nan])
+                view = views[packet[0]-1]
+                row = packet[1:]
+                previous = view["previous"]
+                reset = previous is not None and (row[0] <= previous[0] or row[1] <= previous[1])
+                gap = previous is not None and (row[0] != previous[0]+1 or not 45 <= row[1]-previous[1] <= 55 or not previous[3])
+                if view["origin"] is None or reset:
+                    view["origin"] = row[1]
+                    view["rows"].clear()
+                    view["peaks"].clear()
+                t = (row[1]-view["origin"])/1000
+                if gap:
+                    view["rows"].append([t, np.nan, np.nan, np.nan])
+                view["rows"].append([t, row[4]/1000 if row[3] else np.nan,
+                                     row[7] if row[3] else np.nan, row[6]+2 if row[3] else np.nan])
                 if row[7] and row[3]:
-                    delay = ((row[1]-row[9]) % 2**32)/1000
-                    peaks.append([display_time-delay, row[10]/1000])
-                rate_bpm = rate_estimator.update(
-                    display_time, detected=bool(row[7]),
-                    usable=bool(row[3]) and not row[6], gap=broken,
-                )
-                previous = row
-            while rows and rows[0][0] < display_time-WINDOW_S:
-                rows.popleft()
-            while peaks and peaks[0][0] < display_time-WINDOW_S:
-                peaks.popleft()
-            if rows:
-                data = np.asarray(rows)
-                waveform.set_data(data[:, 0], data[:, 1])
-                breath.set_data(data[:, 0], data[:, 2])
-                motion.set_data(data[:, 0], data[:, 3])
-                if peaks:
-                    peak_data = np.asarray(peaks)
-                    points.set_data(peak_data[:, 0], peak_data[:, 1])
-                else:
-                    points.set_data([], [])
-                ax.relim()
-                ax.autoscale_view(scalex=False)
-                ax.set_xlim(max(0, display_time-WINDOW_S), max(1, display_time+.1))
-            idle = time.monotonic()-status["last"]
-            rate = "--" if rate_bpm is None or idle > 1.0 else f"{rate_bpm:.1f}"
-            ax.set_title(f"MCU Butterworth 4th order, 0.3 Hz | Respiration (30 s window): {rate} breaths/min | N={status['count']} | rejected={status['bad']}" +
-                         (f" | No data {idle:.0f}s" if idle > 5 else ""))
+                    view["peaks"].append([t-((row[1]-row[9]) % 2**32)/1000,row[10]/1000])
+                view["bpm"] = view["rate"].update(t, detected=bool(row[7]),
+                    usable=bool(row[3]) and not row[6], gap=gap)
+                view["previous"], view["elapsed"] = row, t
+                view["received"] = time.monotonic()
+                view["count"] += 1
+            for channel, view in enumerate(views):
+                t = view["elapsed"]
+                for name in ("rows", "peaks"):
+                    while view[name] and view[name][0][0] < t-WINDOW_S:
+                        view[name].popleft()
+                if view["rows"]:
+                    data = np.asarray(view["rows"])
+                    for name, column in (("waveform",1),("breath",2),("motion",3)):
+                        view[name].set_data(data[:,0],data[:,column])
+                    peaks = np.asarray(view["peaks"])
+                    view["markers"].set_data(peaks[:,0] if peaks.size else [],peaks[:,1] if peaks.size else [])
+                    view["ax"].relim()
+                    view["ax"].autoscale_view(scalex=False)
+                    view["ax"].set_xlim(max(0,t-WINDOW_S),max(1,t+.1))
+                idle = time.monotonic()-view["received"]
+                rate = "--" if view["bpm"] is None or idle>1 else f"{view['bpm']:.1f}"
+                view["ax"].set_title(f"FSR {channel+1} / PA{channel} | 0.3 Hz BW4 | RR (30 s): {rate} /min | N={view['count']}" +
+                                      (" | NO DATA" if idle>5 else ""))
             fig.canvas.draw_idle()
             plt.pause(.05)
     except KeyboardInterrupt:
@@ -182,7 +184,7 @@ def main():
         worker.join()
         fig.savefig(folder / "last_window.png", dpi=160)
         plt.close(fig)
-    print(f"Saved {status['count']} rows to {path}")
+    print(f"Saved {status['count']} rows. Rejected {status['bad']} lines. Output: {folder}")
     if status["error"]:
         print(status["error"])
 
