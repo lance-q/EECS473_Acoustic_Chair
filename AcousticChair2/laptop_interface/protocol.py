@@ -59,6 +59,13 @@ def optional_number(value: str) -> float | None:
 def parse_sensor(line: str) -> SensorSample:
     # Optional eighth field: breathing rate in breaths/min. Blank/NA means absent.
     fields = line.strip().split(",")
+    # Current firmware sends seq,timestamp_ms,raw_adc,conversion_ok.
+    if len(fields) == 4 and fields[0].isdigit():
+        sequence, timestamp, adc, ok = map(int, fields)
+        if sequence < 0 or timestamp < 0 or not 0 <= adc <= 4095 or ok not in (0, 1):
+            raise ValueError("Invalid raw sensor sample")
+        return SensorSample(timestamp, float(adc) if ok else None,
+                            None, None, None, None)
     if len(fields) not in (7, 8) or fields[0] != "SENSOR":
         raise ValueError("Expected SENSOR with 7 or 8 fields")
     timestamp = int(fields[1])

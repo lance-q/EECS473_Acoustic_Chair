@@ -533,10 +533,11 @@ void Respiration_Stop(void)
 void Respiration_Poll(void)
 {
   /* A is shared between successive round trips: A-B-C-B-A-B-C-B-A. */
-  static const uint32_t sequence[] = {0U, 1U, 2U, 1U};
+  static const uint32_t sequence[] = {0U, 1U, 2U, 1U, 0U};
   if (!respiration_active || (int32_t)(HAL_GetTick() - respiration_deadline) < 0) return;
-  if (respiration_zone == 4U) {
-    respiration_zone = 0;
+  if (respiration_zone == 5U) {
+    /* The final A has finished. Share it with the next round trip. */
+    respiration_zone = 1;
     if (respiration_cycles && ++respiration_completed >= respiration_cycles) {
       Respiration_Stop();
       return;

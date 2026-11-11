@@ -99,7 +99,8 @@ class SerialWorker(QThread):
                         audio.feed(line)
                         if line.startswith("PCM_") and not line.startswith("PCM_INFO,"):
                             continue
-                        if not line.startswith("SENSOR,"):
+                        if not (line.startswith("SENSOR,") or
+                                (len(line.split(",")) == 4 and line.split(",", 1)[0].isdigit())):
                             self.message.emit(line[:200])
                             continue
                         try:
