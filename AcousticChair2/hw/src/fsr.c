@@ -13,112 +13,141 @@ static const float initial_state[2][2] = {
 
 static ADC_HandleTypeDef *adc;
 typedef struct {
-float state[2][2], history[10], window[21];
-uint32_t times[21];
-uint32_t previous_time, last_peak;
-unsigned history_index, window_count;
-float safe_value, bpm;
-uint8_t initialized, have_peak;
+    float state[2][2], history[10], window[21];
+    uint32_t times[21];
+    uint32_t previous_time, last_peak;
+    unsigned history_index, window_count;
+    float safe_value, bpm;
+    uint8_t initialized, have_peak;
+} FSR; 
+static FSR sensors[2]; // Two sensors we have
 
-} FSR_State;
-static FSR_State sensors[2];
-
-static void ResetDetector(FSR_State *detector)
+static void resetFSR(FSR *fsr)
 {
-    detector->window_count=0;
-    detector->have_peak=0;
-    detector->bpm=-1.0f;
+    fsr->window_count=0;
+    fsr->have_peak=0;
+    fsr->bpm=-1.0f;
 }
 void FSR_Init(ADC_HandleTypeDef *hadc)
 {
     adc=hadc;
     memset(sensors,0,sizeof(sensors));
-    for(unsigned i=0;i<2;i++)ResetDetector(&sensors[i]);
+    for(unsigned i=0;i<2;i++)resetFSR(&sensors[i]);
 }
-static float Filter(FSR_State *detector,float input)
-{
-    for(unsigned stage=0;stage<2;stage++) {
-        float output=sos[stage][0]*input+detector->state[stage][0];
-        detector->state[stage][0]=sos[stage][1]*input-sos[stage][4]*output+detector->state[stage][1];
-        detector->state[stage][1]=sos[stage][2]*input-sos[stage][5]*output;
+static float Filter(FSR *fsr, float input)
+{   // Pass through two stage of filters
+    for(unsigned stage=0; stage<2; stage++) {
+        float output=sos[stage][0]*input+fsr->state[stage][0];
+        fsr->state[stage][0]=sos[stage][1]*input-sos[stage][4]*output+fsr->state[stage][1];
+        fsr->state[stage][1]=sos[stage][2]*input-sos[stage][5]*output;
         input=output;
     }
     return input;
 }
 static void CaptureChannel(UART_HandleTypeDef *uart,uint32_t seq,unsigned channel)
 {
-    FSR_State *detector=&sensors[channel];
+    FSR *fsr = &sensors[channel];
     ADC_ChannelConfTypeDef config={0};
-    config.Channel=channel==0 ? ADC_CHANNEL_5 : ADC_CHANNEL_6;
+
+    config.Channel=channel==0 ? ADC_CHANNEL_5 : ADC_CHANNEL_9; // PA0 & PA4
     config.Rank=ADC_REGULAR_RANK_1;
     config.SamplingTime=ADC_SAMPLETIME_247CYCLES_5;
     config.SingleDiff=ADC_SINGLE_ENDED;
     config.OffsetNumber=ADC_OFFSET_NONE;
     config.Offset=0;
     HAL_StatusTypeDef configured=adc ? HAL_ADC_ConfigChannel(adc,&config) : HAL_ERROR;
+
+    // Some flags for indicating capturing results.
     uint32_t stamp=HAL_GetTick(), raw=0, peak_stamp=0;
     float filtered=0, guarded=0, peak_value=0;
     unsigned ok=0, movement=0, peak=0;
+    // Get raw values
     if(configured==HAL_OK && HAL_ADC_Start(adc)==HAL_OK) {
         if(HAL_ADC_PollForConversion(adc,10)==HAL_OK) {
             raw=HAL_ADC_GetValue(adc);ok=1;
         }
         if(HAL_ADC_Stop(adc)!=HAL_OK)ok=0;
     }
-    if(!ok) {detector->initialized=0;ResetDetector(detector);}
+
+    if(!ok){
+        // Not okay, reset the fsr
+        fsr->initialized=0;
+        resetFSR(fsr);
+    }
     else {
-        uint32_t interval=stamp-detector->previous_time;
-        if(!detector->initialized || interval<45U || interval>55U) {
-            for(unsigned stage=0;stage<2;stage++)
-                for(unsigned j=0;j<2;j++)detector->state[stage][j]=initial_state[stage][j]*raw;
-            for(unsigned j=0;j<10;j++)detector->history[j]=(float)raw;
-            detector->history_index=0;detector->safe_value=(float)raw;
-            ResetDetector(detector);detector->initialized=1;
-        }
-        detector->previous_time=stamp;
-        filtered=Filter(detector,(float)raw);
-        movement=fabsf(filtered-detector->history[detector->history_index])>FSR_MOVEMENT_THRESHOLD;
-        detector->history[detector->history_index]=filtered;
-        detector->history_index=(detector->history_index+1)%10;
-        if(!movement)detector->safe_value=filtered;
-        guarded=detector->safe_value;
-        if(movement)ResetDetector(detector);
-        else {
-            if(detector->have_peak && (uint32_t)(stamp-detector->last_peak)>=15500U)ResetDetector(detector);
-            if(detector->window_count==21) {
-                memmove(detector->window,detector->window+1,20*sizeof(float));
-                memmove(detector->times,detector->times+1,20*sizeof(uint32_t));
-                detector->window_count=20;
+        uint32_t interval=stamp - fsr->previous_time;
+        if(!fsr->initialized || interval<45U || interval>55U) {
+            for(unsigned stage=0; stage<2; stage++){
+                for(unsigned j=0; j<2; j++){
+                    fsr->state[stage][j]=initial_state[stage][j]*raw;
+                }
             }
-            detector->window[detector->window_count]=guarded;detector->times[detector->window_count]=stamp;detector->window_count++;
-            if(detector->window_count==21) {
-                float center=detector->window[10], left=detector->window[0],right=detector->window[11];
+                
+            for(unsigned j=0;j<10;j++){
+                fsr->history[j]=(float)raw;
+            }
+            fsr->history_index=0;
+            fsr->safe_value=(float)raw;
+            resetFSR(fsr);
+            fsr->initialized=1;
+        }
+        fsr->previous_time=stamp;
+        filtered=Filter(fsr, (float)raw);
+        movement=fabsf(filtered - fsr->history[fsr->history_index]) > FSR_MOVEMENT_THRESHOLD;
+        fsr->history[fsr->history_index]=filtered;
+        fsr->history_index=(fsr->history_index+1)%10;
+
+        if(!movement){
+            fsr->safe_value=filtered;
+        }
+        guarded=fsr->safe_value;
+        if(movement){
+            resetFSR(fsr);
+        }
+        else {
+            if(fsr->have_peak && (uint32_t)(stamp - fsr->last_peak)>=15500U){
+                resetFSR(fsr);
+            }
+            if(fsr->window_count==21) {
+                memmove(fsr->window,fsr->window+1,20*sizeof(float));
+                memmove(fsr->times,fsr->times+1,20*sizeof(uint32_t));
+                fsr->window_count=20;
+            }
+            fsr->window[fsr->window_count]=guarded;
+            fsr->times[fsr->window_count]=stamp;
+            fsr->window_count++;
+            if(fsr->window_count==21) {
+                float center=fsr->window[10];
+                float left=fsr->window[0];
+                float right=fsr->window[11];
                 unsigned maximum=1;
                 for(unsigned j=0;j<21;j++) {
-                    if(j!=10 && detector->window[j]>=center)maximum=0;
-                    if(j<10 && detector->window[j]<left)left=detector->window[j];
-                    if(j>10 && detector->window[j]<right)right=detector->window[j];
+                    if(j!=10 && fsr->window[j]>=center)maximum=0;
+                    if(j<10 && fsr->window[j]<left)left=fsr->window[j];
+                    if(j>10 && fsr->window[j]<right)right=fsr->window[j];
                 }
-                uint32_t distance=detector->times[10]-detector->last_peak;
+                uint32_t distance=fsr->times[10]-fsr->last_peak;
                 if(maximum && center-left>=FSR_MIN_LOCAL_HEIGHT && center-right>=FSR_MIN_LOCAL_HEIGHT &&
-                   (!detector->have_peak || distance>800U)) {
-                    peak=1;peak_stamp=detector->times[10];peak_value=center;
-                    if(detector->have_peak && distance<15000U) {
+                   (!fsr->have_peak || distance>800U)) {
+                    peak=1;
+                    peak_stamp=fsr->times[10];
+                    peak_value=center;
+                    if(fsr->have_peak && distance<15000U) {
                         float instant=60000.0f/distance;
-                        detector->bpm=detector->bpm<0 ? instant : .7f*detector->bpm+.3f*instant;
+                        fsr->bpm=fsr->bpm<0 ? instant : .7f*fsr->bpm+.3f*instant;
                     }
-                    detector->last_peak=peak_stamp;detector->have_peak=1;
+                    fsr->last_peak=peak_stamp;fsr->have_peak=1;
                 }
             }
         }
     }
-    /* Fixed-point fields avoid printf floating-point linker dependencies. */
+    // Fixed-point fields avoid printf floating-point linker dependencies. 
     char message[192];
     int length=snprintf(message,sizeof(message),
         "%u,%lu,%lu,%lu,%u,%ld,%ld,%u,%u,%ld,%lu,%ld\r\n",
         channel+1,(unsigned long)seq,(unsigned long)stamp,(unsigned long)raw,ok,
         (long)lroundf(filtered*1000),(long)lroundf(guarded*1000),movement,peak,
-        detector->bpm<0 ? -1L : (long)lroundf(detector->bpm*1000),
+        fsr->bpm<0 ? -1L : (long)lroundf(fsr->bpm*1000),
         (unsigned long)peak_stamp,(long)lroundf(peak_value*1000));
     if(length>0 && length<(int)sizeof(message))
         HAL_UART_Transmit(uart,(uint8_t*)message,(uint16_t)length,20);
