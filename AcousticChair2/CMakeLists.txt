@@ -52,6 +52,16 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     hw/src/fsr.c
 )
 
+# The 4 kHz waveform ISR must leave time for a complete 400 kHz I2C frame.
+# Retain Debug symbols, but optimize the sample rendering and DAC submission.
+set_source_files_properties(
+    hw/src/transducer_array.c
+    hw/src/mcp4728.c
+    PROPERTIES COMPILE_OPTIONS "-O2"
+)
+# DMA completion and I2C interrupt service share the same 250 us deadline.
+target_compile_options(STM32_Drivers PRIVATE -O2)
+
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths

@@ -3,7 +3,8 @@
 
 /* TODO: Change only this macro when changing the number of independently
  * driven outputs. Rebuild after changing it. Each MCP4728 provides four outputs;
- * additional chips must be wired to I2C1 with addresses 0x61, 0x62, ... 0x67.
+ * additional chips must be wired to I2C3 (A6=SCL, D12=SDA) at addresses
+ * 0x61, 0x62, ... 0x67.
  * All chips share the LDAC signal. The first chip remains at 0x60. */
 #ifndef TRANSDUCER_COUNT
 #define TRANSDUCER_COUNT 3U
@@ -21,7 +22,7 @@
   ((TRANSDUCER_DAC_COUNT <= 1U) ? 1U : \
    (TRANSDUCER_DAC_COUNT <= 2U) ? 2U : \
    (TRANSDUCER_DAC_COUNT <= 4U) ? 4U : 8U)
-#define TRANSDUCER_SAMPLE_RATE_HZ (8000U / TRANSDUCER_TRANSFER_SLOTS)
+#define TRANSDUCER_SAMPLE_RATE_HZ (4000U / TRANSDUCER_TRANSFER_SLOTS)
 #define TRANSDUCER_SAMPLE_PERIOD_TICKS (1000000U / TRANSDUCER_SAMPLE_RATE_HZ)
 #define TRANSDUCER_MAX_FREQUENCY_HZ \
   ((TRANSDUCER_SAMPLE_RATE_HZ / 4U < 500U) ? TRANSDUCER_SAMPLE_RATE_HZ / 4U : 500U)
