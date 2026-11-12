@@ -3,14 +3,11 @@
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
-    QComboBox, QPushButton, QCheckBox, QLabel, QFileDialog, QMessageBox,
+    QComboBox, QPushButton, QCheckBox, QLabel,
     QScrollArea, QSizePolicy, QTabWidget, QSpinBox,
 )
 from .protocol import parse_device_info, parse_device_state, start_all
-from .recording import Recorder
-from .sensor_plot import SensorPanel
 from .serial_comm import SerialWorker, available_ports
-from .simulation import Simulator
 from .transducer_control import ZonePanel
 from .tone_panel import TonePanel
 
@@ -29,10 +26,6 @@ class MainWindow(QMainWindow):
         self.frequency_max = frequency_max
         self.closing = False
         self.shutdown_complete = False
-        self.recorder = Recorder()
-        self.exported_count = 0
-        self.simulator = Simulator(self)
-        self.simulator.sample.connect(self.receive)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         self.setCentralWidget(scroll)
@@ -43,7 +36,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
 
-        connection = QGroupBox("Connection and recording")
+        connection = QGroupBox("Connection")
         grid = QGridLayout(connection)
         grid.setContentsMargins(6, 6, 6, 6)
         grid.setVerticalSpacing(4)
@@ -57,19 +50,11 @@ class MainWindow(QMainWindow):
         self.connect_button.clicked.connect(self.toggle_connection)
         self.connection_status = QLabel("Disconnected")
         self.connection_status.setWordWrap(True)
-        self.record_button = QPushButton("Start recording")
-        self.record_button.clicked.connect(self.toggle_recording)
-        self.export_button = QPushButton("Export CSV…")
-        self.export_button.clicked.connect(self.export_csv)
-        self.record_status = QLabel("0 recorded samples")
         grid.addWidget(self.ports, 0, 0)
         grid.addWidget(self.refresh_button, 0, 1)
         grid.addWidget(self.simulation, 0, 2)
         grid.addWidget(self.connect_button, 0, 3)
         grid.addWidget(self.connection_status, 1, 0, 1, 4)
-        grid.addWidget(self.record_button, 2, 0)
-        grid.addWidget(self.export_button, 2, 1)
-        grid.addWidget(self.record_status, 2, 2, 1, 2)
         layout.addWidget(connection)
 
         self.controls = QGroupBox("Transducer control · requested settings")
@@ -125,16 +110,8 @@ class MainWindow(QMainWindow):
         self.tone.stop_requested.connect(self.stop_tone)
         self.tone.changed.connect(self.update_controls)
         layout.addWidget(self.tone)
-        self.sensors = SensorPanel()
-        self.sensors.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
-        self.sensors.setMinimumHeight(200)
-        layout.addWidget(self.sensors, 1)
         self.refresh_ports()
         self.update_controls()
-        self.record_timer = QTimer(self)
-        self.record_timer.setInterval(500)
-        self.record_timer.timeout.connect(self.update_record_status)
-        self.record_timer.start()
         self.handshake_timer = QTimer(self)
         self.handshake_timer.setSingleShot(True)
         self.handshake_timer.setInterval(3000)
@@ -242,7 +219,6 @@ class MainWindow(QMainWindow):
         self.connect_button.setText("Disconnect" if busy else "Connect")
         self.controls.setEnabled(self.online and
                                  (self.simulation.isChecked() or self.device_info is not None))
-        self.record_button.setEnabled(self.online or self.recorder.active)
         ready = self.online and not self.simulation.isChecked()
         self.tone.set_connection(self.device_info if ready else None,
                                         self.pcm_capabilities if ready else None)
@@ -279,14 +255,12 @@ class MainWindow(QMainWindow):
         if self.worker is not None or self.online:
             self.disconnect_device()
             return
-        self.sensors.reset()
         self.device_info = None
         self.command_error = ""
         if self.simulation.isChecked():
             self.configure_zones(3, self.frequency_min, self.frequency_max)
             self.online = True
-            self.connection_status.setText("SIMULATION · synthetic sensor data; no hardware connected")
-            self.simulator.start()
+            self.connection_status.setText("SIMULATION · control preview; no hardware connected")
         else:
             port = self.selected_port()
             if not port:
@@ -294,7 +268,6 @@ class MainWindow(QMainWindow):
                 return
             self.connection_status.setText(f"Connecting to {port}…")
             self.worker = SerialWorker(port, parent=self)
-            self.worker.sample.connect(self.receive)
             self.worker.connected.connect(self.serial_connected)
             self.worker.problem.connect(self.connection_status.setText)
             self.worker.message.connect(self.device_message)
@@ -314,13 +287,9 @@ class MainWindow(QMainWindow):
 
     def disconnect_device(self):
         self.handshake_timer.stop()
-        self.simulator.stop()
         self.online = False
         self.device_info = None
         self.pcm_capabilities = None
-        self.recorder.active = False
-        self.record_button.setText("Start recording")
-        self.sensors.reset()
         for zone in self.zones:
             zone.cancel_pending_settings()
             zone.set_running(False)
@@ -382,39 +351,6 @@ class MainWindow(QMainWindow):
             self.send_commands([z.settings_command() for z in enabled]
                                + [start_all([z.zone for z in enabled])])
 
-    def receive(self, sample):
-        if not self.online:
-            return
-        self.sensors.receive(sample)
-        try:
-            self.recorder.append(sample, "simulation" if self.simulation.isChecked() else "serial")
-        except OSError as exc:
-            self.recorder.active = False
-            self.record_button.setText("Start recording")
-            self.connection_status.setText(f"Recording stopped: {exc}")
-
-    def toggle_recording(self):
-        self.recorder.active = not self.recorder.active
-        self.record_button.setText("Stop recording" if self.recorder.active else "Start recording")
-        self.update_record_status()
-
-    def update_record_status(self):
-        self.record_status.setText(f"{'Recording · ' if self.recorder.active else ''}"
-                                   f"{self.recorder.count} samples (this session)")
-
-    def export_csv(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export recorded samples", "chair_sensors.csv",
-                                             "CSV files (*.csv)")
-        if not path:
-            return False
-        try:
-            self.recorder.export(path)
-        except OSError as exc:
-            QMessageBox.warning(self, "Export failed", str(exc))
-            return False
-        self.exported_count = self.recorder.count
-        return True
-
     def shutdown(self):
         """Finish conversion/serial threads and callbacks before Qt teardown."""
         if self.shutdown_complete:
@@ -422,9 +358,7 @@ class MainWindow(QMainWindow):
         self.shutdown_complete = True
         self.closing = True
         self.online = False
-        self.record_timer.stop()
         self.handshake_timer.stop()
-        self.simulator.stop()
         for panel in self.zones:
             panel.cancel_pending_settings()
         if self.worker:
@@ -432,25 +366,11 @@ class MainWindow(QMainWindow):
             self.worker.wait()
             self.worker.deleteLater()
             self.worker = None
-        self.sensors.shutdown()
-        self.recorder.active = False
-        self.recorder.close()
 
     def closeEvent(self, event):
         if self.shutdown_complete:
             event.accept()
             return
-        if not self.closing and self.recorder.count > self.exported_count:
-            result = QMessageBox.question(
-                self, "Unexported recording", "Export recorded samples before closing?",
-                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
-                | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save)
-            if result == QMessageBox.StandardButton.Cancel:
-                event.ignore()
-                return
-            if result == QMessageBox.StandardButton.Save and not self.export_csv():
-                event.ignore()
-                return
         self.closing = True
         self.disconnect_device()
         if self.worker:

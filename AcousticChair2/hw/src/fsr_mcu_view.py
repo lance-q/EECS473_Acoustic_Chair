@@ -34,7 +34,8 @@ class Fusion:
         self.pending.append((stamp, channel))
         self.pending.sort()
 
-    def advance(self, now):
+    # Choose 1 or 2 or combine the signals. generate events
+    def events(self, now):
         result = []
         while self.pending and self.pending[0][0] <= now - FUSION_DELAY_S:
             first = self.pending.pop(0)
@@ -48,7 +49,7 @@ class Fusion:
         return result
 
 
-class Recording:
+class Process:
     def __init__(self, event_writer, rate_writer):
         self.event_writer, self.rate_writer = event_writer, rate_writer
         self.samples = [[], []]
@@ -65,7 +66,8 @@ class Recording:
         self.now = 0.0
         self.last_rate_time = -1.0
 
-    def ingest(self, row):
+    #  Parsing the message received
+    def parsing(self, row):
         ch, seq, tick, raw, ok, filt, guard, move, peak, bpm, peak_tick, peak_value = row
         i = ch - 1
         prev = self.previous[i]
@@ -106,8 +108,9 @@ class Recording:
                     for s in self.latest)
         self.quality.append((self.now, valid))
 
-    def advance(self):
-        for event in self.fusion.advance(self.now):
+    # Calculate the respiration rate
+    def cal_respiration(self):
+        for event in self.fusion.events(self.now):
             self.events.append((self.epoch,) + event)
             self.event_writer.writerow((self.epoch,) + event)
             self.rate_events.append(event[0])
@@ -189,7 +192,7 @@ def draw(axes, record, full=False, stale=False):
 
 
 def main():
-    folder = desktop_path() / "FSR_Recordings" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_dual_OR"
+    folder = desktop_path() / "FSR_Processs" / f"{datetime.now():%Y%m%d_%H%M%S_%f}_dual_OR"
     folder.mkdir(parents=True)
     (folder / "settings.json").write_text(json.dumps({k: v for k, v in globals().items()
         if k.isupper() and isinstance(v, (str, float, int))}, indent=2), encoding="utf-8")
@@ -251,7 +254,7 @@ def main():
         ew, rw = csv.writer(eo), csv.writer(ro)
         ew.writerow(["epoch", "event_s", "source", "fsr1_peak_s", "fsr2_peak_s"])
         rw.writerow(["epoch", "time_s", "breaths_per_min"])
-        record = Recording(ew, rw)
+        record = Process(ew, rw)
         worker = threading.Thread(target=receive, daemon=True)
         worker.start()
         threading.Thread(target=keyboard, daemon=True).start()
@@ -261,10 +264,10 @@ def main():
             while not stop.is_set():
                 while True:
                     try:
-                        record.ingest(updates.get_nowait())
+                        record.parsing(updates.get_nowait())
                     except queue.Empty:
                         break
-                record.advance()
+                record.cal_respiration()
                 stale = time.monotonic() - status["last"] > 1
                 draw(axes, record, stale=stale)
                 fig.suptitle("NO UART DATA" if stale else "Dual FSR: timestamp-based OR fusion")
@@ -278,8 +281,8 @@ def main():
             stop.set()
             worker.join(timeout=2)
             while not updates.empty():
-                record.ingest(updates.get_nowait())
-            record.advance()
+                record.parsing(updates.get_nowait())
+            record.cal_respiration()
             # End-of-record events lack a complete matching window; save separately.
             with (folder / "pending_events.csv").open("w", newline="") as out:
                 writer = csv.writer(out)

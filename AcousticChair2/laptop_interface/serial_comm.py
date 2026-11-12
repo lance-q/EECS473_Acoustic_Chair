@@ -7,7 +7,7 @@ from PySide6.QtCore import QThread, Signal
 import serial
 from serial.tools import list_ports
 
-from .protocol import LineDecoder, parse_sensor
+from .protocol import LineDecoder
 from .pcm_stream import AudioRequest, PcmSender
 
 
@@ -27,7 +27,6 @@ def command_payload(commands: list[str]) -> bytes:
 
 
 class SerialWorker(QThread):
-    sample = Signal(object)
     connected = Signal()
     problem = Signal(str)
     message = Signal(str)
@@ -99,14 +98,13 @@ class SerialWorker(QThread):
                         audio.feed(line)
                         if line.startswith("PCM_") and not line.startswith("PCM_INFO,"):
                             continue
-                        if not (line.startswith("SENSOR,") or
-                                (len(line.split(",")) == 4 and line.split(",", 1)[0].isdigit())):
-                            self.message.emit(line[:200])
+                        # Sensor telemetry belongs to the standalone FSR viewer.
+                        # Drain these lines without forwarding them to the control UI.
+                        fields = line.split(",")
+                        if line.startswith("SENSOR,") or (
+                                len(fields) in (4, 12) and fields[0].isdigit()):
                             continue
-                        try:
-                            self.sample.emit(parse_sensor(line))
-                        except ValueError:
-                            self.message.emit("Ignored malformed sensor message")
+                        self.message.emit(line[:200])
                 # Best effort only; a lost USB link cannot guarantee physical shutdown.
                 device.write(command_payload(["STOP_ALL"]))
         except (serial.SerialException, OSError, ValueError) as exc:
