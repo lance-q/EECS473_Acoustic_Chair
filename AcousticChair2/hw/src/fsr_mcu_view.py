@@ -12,7 +12,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 import serial
 
-PORT = "COM7"
+PORT = "COM4"
 BAUD = 115200
 FILTER_LABEL = "BW4 0.4 Hz"  # Display only; the MCU controls the filter.
 MATCH_WINDOW_S = 0.8  # Maximum peak-time separation between different sensors.

@@ -28,13 +28,6 @@
 
 #define LAPTOP_BAUD_RATE 115200U
 
-/* Set to 0 to build without the explicit debug audio mode. One stream at a time. */
-#ifndef TRANSDUCER_DEBUG_PCM
-#define TRANSDUCER_DEBUG_PCM 1U
-#endif
-#define TRANSDUCER_PCM_CAPACITY 2048U
-#define TRANSDUCER_PCM_BLOCK_SAMPLES 256U
-
 /* Fade the complete DAC signal (DC bias and sine) on start/stop.
  * Start time also smooths amplitude updates. Set either time to 0 to disable
  * that fade. Tune these values and rebuild if a longer transition is needed. */

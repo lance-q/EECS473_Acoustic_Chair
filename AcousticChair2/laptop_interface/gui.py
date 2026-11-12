@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 from .protocol import parse_device_info, parse_device_state, start_all
 from .serial_comm import SerialWorker, available_ports
 from .transducer_control import ZonePanel
-from .tone_panel import TonePanel
+from .sensing import SensingPanel
 
 
 class MainWindow(QMainWindow):
@@ -20,7 +20,6 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.online = False
         self.device_info = None
-        self.pcm_capabilities = None
         self.command_error = ""
         self.frequency_min = frequency_min
         self.frequency_max = frequency_max
@@ -105,11 +104,8 @@ class MainWindow(QMainWindow):
         grid.addWidget(stop, 6, 3)
         self.pages.addTab(self.respiration, "Respiration loop")
         layout.addWidget(self.pages)
-        self.tone = TonePanel(self)
-        self.tone.play_requested.connect(self.start_tone)
-        self.tone.stop_requested.connect(self.stop_tone)
-        self.tone.changed.connect(self.update_controls)
-        layout.addWidget(self.tone)
+        self.sensing = SensingPanel(self)
+        layout.addWidget(self.sensing)
         self.refresh_ports()
         self.update_controls()
         self.handshake_timer = QTimer(self)
@@ -147,20 +143,6 @@ class MainWindow(QMainWindow):
 
     def device_message(self, line):
         if not self.online:
-            return
-        if line.startswith("PCM_INFO,"):
-            try:
-                fields = line.split(",")
-                if len(fields) != 4:
-                    raise ValueError("Invalid PCM capabilities")
-                enabled, capacity, block = map(int, fields[1:])
-                if enabled == 1 and 1 <= block <= 256 and block <= capacity <= 8192:
-                    self.pcm_capabilities = (capacity, block)
-                else:
-                    self.pcm_capabilities = None
-            except ValueError:
-                self.pcm_capabilities = None
-            self.update_controls()
             return
         if line.startswith("INFO,"):
             try:
@@ -220,12 +202,7 @@ class MainWindow(QMainWindow):
         self.controls.setEnabled(self.online and
                                  (self.simulation.isChecked() or self.device_info is not None))
         ready = self.online and not self.simulation.isChecked()
-        self.tone.set_connection(self.device_info if ready else None,
-                                        self.pcm_capabilities if ready else None)
-        for panel in self.zones:
-            panel.setEnabled(panel.zone != self.tone.active_channel)
-        self.start_all_button.setEnabled(not self.tone.busy)
-        self.respiration.setEnabled(ready and self.device_info is not None and len(self.zones) >= 3 and not self.tone.busy)
+        self.respiration.setEnabled(ready and self.device_info is not None and len(self.zones) >= 3)
         if self.device_info:
             for fields in self.respiration_fields:
                 fields[0].setMaximum(min(self.frequency_max, self.device_info.max_frequency_hz))
@@ -235,27 +212,12 @@ class MainWindow(QMainWindow):
             zone.cancel_pending_settings()
         self.send_commands(["RESP_START," + ",".join(str(f.value()) for row in self.respiration_fields for f in row)])
 
-    def start_tone(self, request):
-        if not self.worker or not self.online or self.device_info is None:
-            self.tone.set_stream_state("Connect before playing debug audio", False, request.channel)
-            return
-        self.zones[request.channel - 1].cancel_pending_settings()
-        self.worker.play_audio(request)
-
-    def stop_tone(self):
-        if self.worker:
-            self.worker.stop_audio()
-
-    def tone_state(self, message, active, channel):
-        self.tone.set_stream_state(message, active, channel)
-        if not active and self.online and self.worker:
-            self.worker.send(["GET_STATUS"])
-
     def toggle_connection(self):
         if self.worker is not None or self.online:
             self.disconnect_device()
             return
         self.device_info = None
+        self.sensing.reset()
         self.command_error = ""
         if self.simulation.isChecked():
             self.configure_zones(3, self.frequency_min, self.frequency_max)
@@ -268,10 +230,10 @@ class MainWindow(QMainWindow):
                 return
             self.connection_status.setText(f"Connecting to {port}…")
             self.worker = SerialWorker(port, parent=self)
+            self.worker.sensor.connect(self.receive_sensor)
             self.worker.connected.connect(self.serial_connected)
             self.worker.problem.connect(self.connection_status.setText)
             self.worker.message.connect(self.device_message)
-            self.worker.audio_state.connect(self.tone_state)
             self.worker.finished.connect(self.serial_finished)
             self.worker.start()
         self.update_controls()
@@ -279,17 +241,17 @@ class MainWindow(QMainWindow):
     def serial_connected(self):
         if self.worker and not self.worker.stopping.is_set():
             self.online = True
-            self.connection_status.setText(f"Connected · {self.worker.port} · 115200 baud")
+            self.connection_status.setText(f"Control + sensing · {self.worker.port} · {self.worker.baudrate} baud")
             self.update_controls()
             # Reconnection never restarts actuators automatically.
             self.handshake_timer.start()
-            self.send_commands(["STOP_ALL", "INFO", "GET_STATUS", "PCM_INFO"])
+            self.send_commands(["STOP_ALL", "INFO", "GET_STATUS"])
 
     def disconnect_device(self):
         self.handshake_timer.stop()
         self.online = False
+        self.sensing.reset()
         self.device_info = None
-        self.pcm_capabilities = None
         for zone in self.zones:
             zone.cancel_pending_settings()
             zone.set_running(False)
@@ -351,6 +313,10 @@ class MainWindow(QMainWindow):
             self.send_commands([z.settings_command() for z in enabled]
                                + [start_all([z.zone for z in enabled])])
 
+    def receive_sensor(self, row):
+        if self.online and not self.simulation.isChecked():
+            self.sensing.receive(row)
+
     def shutdown(self):
         """Finish conversion/serial threads and callbacks before Qt teardown."""
         if self.shutdown_complete:
@@ -359,6 +325,7 @@ class MainWindow(QMainWindow):
         self.closing = True
         self.online = False
         self.handshake_timer.stop()
+        self.sensing.shutdown()
         for panel in self.zones:
             panel.cancel_pending_settings()
         if self.worker:

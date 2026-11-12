@@ -92,65 +92,6 @@ void TransducerArray_StopAll(void);
  * expiry even while the soft-stop tail is still being rendered. */
 bool TransducerArray_IsPlaying(TransducerChannel channel);
 
-typedef enum
-{
-  TRANSDUCER_PCM_IDLE, TRANSDUCER_PCM_READY, TRANSDUCER_PCM_RUNNING,
-  TRANSDUCER_PCM_DRAINING, TRANSDUCER_PCM_STOPPING, TRANSDUCER_PCM_UNDERRUN
-} TransducerPcmState;
-
-typedef struct
-{
-  uint32_t session, next_sequence, free_samples, underruns, transfer_underruns;
-  TransducerPcmState state;
-} TransducerPcmStatus;
-
-/**
- * @brief Reserve an idle channel for debug PCM, excluding DDS on that channel.
- * @param channel Zero-based output ID, already stopped with its fade finished.
- * @param session Nonzero stream token; stale packets from other tokens are rejected.
- * @param sample_rate Must equal TRANSDUCER_SAMPLE_RATE_HZ; timer settings stay unchanged.
- * @return HAL_OK on reservation; HAL_BUSY for an occupied output/stream; HAL_ERROR
- *   for invalid parameters, initialization, or a compile-time disabled debug mode.
- */
-HAL_StatusTypeDef TransducerArray_PcmOpen(TransducerChannel channel, uint32_t session,
-                                         uint32_t sample_rate);
-/**
- * @brief Atomically publish one validated sample block from main to the timer ISR.
- * @param session Current stream token.
- * @param sequence Expected zero-based packet sequence; duplicates are rejected.
- * @param samples Non-NULL unsigned 12-bit codes, within 2048 +/- default amplitude.
- * @param count Number of samples, 1..TRANSDUCER_PCM_BLOCK_SAMPLES.
- * @return HAL_OK when queued; HAL_ERROR for invalid state, samples, sequence, or space.
- */
-HAL_StatusTypeDef TransducerArray_PcmPush(uint32_t session, uint32_t sequence,
-                                         const uint16_t *samples, uint32_t count);
-/**
- * @brief Start the prebuffered PCM stream with the existing soft envelope.
- * @param session Current stream token; at least one sample must be buffered.
- * @return HAL_OK on start, otherwise HAL_ERROR or the timer-start error.
- */
-HAL_StatusTypeDef TransducerArray_PcmStart(uint32_t session);
-/**
- * @brief Mark end of input; buffered samples drain before the soft stop.
- * @param session Current running or prebuffering stream token. Marking a short
- *   file before starting avoids a race between its last sample and the END command.
- * @return HAL_OK on acceptance; HAL_ERROR for the wrong token/state.
- */
-HAL_StatusTypeDef TransducerArray_PcmEnd(uint32_t session);
-/**
- * @brief Discard queued PCM and soft-stop the reserved output (including prefill).
- * @param session Current stream token; stale stop requests are ignored with error.
- * @return HAL_OK on acceptance, including an already stopped matching stream;
- *   HAL_ERROR for a different token or a disabled debug mode.
- */
-HAL_StatusTypeDef TransducerArray_PcmStop(uint32_t session);
-/**
- * @brief Snapshot PCM credits, state and underrun counters from main context.
- * @param status Non-NULL destination; no PCM sample data is copied.
- * @return None (void).
- */
-void TransducerArray_PcmStatus(TransducerPcmStatus *status);
-
 /**
  * @brief Play A-B-C-B repeatedly, returning to A, with independent playback settings.
  * @param configs Non-NULL array of three configurations, ordered A through C.

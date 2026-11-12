@@ -116,3 +116,12 @@ def start_all(zones: list[int]) -> str:
             or any(not 1 <= z <= MAX_TRANSDUCERS for z in zones)):
         raise ValueError("Select at least one zone")
     return "START_ALL," + ",".join(map(str, zones))
+
+
+def parse_fsr(line):
+    """Use the same twelve-field validation as the standalone receiver."""
+    row = tuple(map(int, line.strip().split(",")))
+    if (len(row) != 12 or row[0] not in (1, 2)
+            or any(row[i] not in (0, 1) for i in (4, 7, 8))):
+        raise ValueError("Invalid dual-FSR message")
+    return row

@@ -97,111 +97,6 @@ static HAL_StatusTypeDef SetZone(uint32_t channel, uint32_t frequency,
   return HAL_OK;
 }
 
-/**
- * @brief Decode a strict base64 block and validate its CRC-16/CCITT-FALSE.
- * @param text NUL-terminated base64 of packed 12-bit pairs (three bytes per pair).
- * @param count Number of requested samples, 1..TRANSDUCER_PCM_BLOCK_SAMPLES.
- * @param crc Expected CRC with initial value 0xffff, polynomial 0x1021.
- * @param samples Destination for at least count unsigned DAC codes.
- * @return true for a complete, CRC-valid block; false without publishing any data.
- */
-static bool DecodePcm(const char *text, uint32_t count, uint32_t crc, uint16_t *samples)
-{
-  static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  uint8_t bytes[TRANSDUCER_PCM_BLOCK_SAMPLES / 2U * 3U];
-  uint32_t size = ((count + 1U) / 2U) * 3U;
-  if ((count == 0U) || (count > TRANSDUCER_PCM_BLOCK_SAMPLES) || (crc > 65535U) ||
-      (strlen(text) != size / 3U * 4U)) return false;
-  for (uint32_t i = 0U, out = 0U; out < size; i += 4U, out += 3U)
-  {
-    uint32_t word = 0U;
-    for (uint32_t j = 0U; j < 4U; j++)
-    {
-      const char *position = strchr(alphabet, text[i + j]);
-      if ((position == NULL) || (text[i + j] == '\0')) return false;
-      word = (word << 6) | (uint32_t)(position - alphabet);
-    }
-    bytes[out] = (uint8_t)(word >> 16);
-    bytes[out + 1U] = (uint8_t)(word >> 8);
-    bytes[out + 2U] = (uint8_t)word;
-  }
-  uint16_t actual = 0xffffU;
-  for (uint32_t i = 0U; i < size; i++)
-  {
-    actual ^= (uint16_t)bytes[i] << 8;
-    for (uint32_t bit = 0U; bit < 8U; bit++)
-      actual = (uint16_t)((actual << 1) ^ ((actual & 0x8000U) ? 0x1021U : 0U));
-  }
-  if (actual != crc) return false;
-  for (uint32_t i = 0U; i < count; i++)
-  {
-    uint32_t offset = i / 2U * 3U;
-    samples[i] = (i % 2U == 0U) ?
-        (uint16_t)((bytes[offset] << 4) | (bytes[offset + 1U] >> 4)) :
-        (uint16_t)(((bytes[offset + 1U] & 15U) << 8) | bytes[offset + 2U]);
-  }
-  return true;
-}
-
-/* Return credits and state after each PCM command; never send from the ISR. */
-static void PcmReply(char *reply, size_t size)
-{
-  TransducerPcmStatus status;
-  TransducerArray_PcmStatus(&status);
-  snprintf(reply, size, "PCM_STATUS,%lu,%lu,%lu,%u,%lu,%lu\n",
-      (unsigned long)status.session, (unsigned long)status.next_sequence,
-      (unsigned long)status.free_samples, (unsigned)status.state,
-      (unsigned long)status.underruns, (unsigned long)status.transfer_underruns);
-}
-
-/* PCM commands are an explicit extension; existing DDS command syntax is unchanged. */
-static void ExecutePcm(char **fields, size_t count, char *reply, size_t size)
-{
-  uint32_t numbers[4] = {0};
-  if ((count == 1U) && (strcmp(fields[0], "PCM_INFO") == 0))
-  {
-    snprintf(reply, size, "PCM_INFO,%u,%u,%u\n", TRANSDUCER_DEBUG_PCM ? 1U : 0U,
-             TRANSDUCER_PCM_CAPACITY, TRANSDUCER_PCM_BLOCK_SAMPLES);
-    return;
-  }
-  size_t numeric = count == 6U ? 4U : count - 1U;
-  if ((count < 2U) || (numeric > 4U)) return;
-  for (size_t i = 0U; i < numeric; i++)
-    if (!ParseUnsigned(fields[i + 1U], &numbers[i])) return;
-  snprintf(reply, size, "PCM_ERR,%lu\n", (unsigned long)numbers[0]);
-  HAL_StatusTypeDef result = HAL_ERROR;
-  if ((count == 4U) && (strcmp(fields[0], "PCM_OPEN") == 0))
-  {
-    if ((numbers[1] == 0U) || (numbers[1] > TRANSDUCER_COUNT)) return;
-    Respiration_Stop();
-    result = TransducerArray_PcmOpen(numbers[1] - 1U, numbers[0], numbers[2]);
-    if (result == HAL_BUSY)
-    {
-      snprintf(reply, size, "PCM_BUSY,%lu\n", (unsigned long)numbers[0]);
-      return;
-    }
-  }
-  else if ((count == 6U) && (strcmp(fields[0], "PCM_DATA") == 0))
-  {
-    uint16_t samples[TRANSDUCER_PCM_BLOCK_SAMPLES];
-    if (DecodePcm(fields[5], numbers[2], numbers[3], samples))
-      result = TransducerArray_PcmPush(numbers[0], numbers[1], samples, numbers[2]);
-  }
-  else if (count == 2U)
-  {
-    if (strcmp(fields[0], "PCM_START") == 0) result = TransducerArray_PcmStart(numbers[0]);
-    else if (strcmp(fields[0], "PCM_END") == 0) result = TransducerArray_PcmEnd(numbers[0]);
-    else if (strcmp(fields[0], "PCM_STOP") == 0) result = TransducerArray_PcmStop(numbers[0]);
-    else if (strcmp(fields[0], "PCM_STATUS") == 0)
-    {
-      TransducerPcmStatus status;
-      TransducerArray_PcmStatus(&status);
-      if (status.session == numbers[0]) result = HAL_OK;
-    }
-  }
-  if (result == HAL_OK) PcmReply(reply, size);
-}
-
 /* LaptopCommands_Execute():
  * See laptop_commands.h for purpose, arguments, and return value. */
 void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
@@ -218,12 +113,6 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
   if (!settings_ready) LaptopCommands_Init();
   count = SplitFields(line, fields, sizeof(fields) / sizeof(fields[0]));
   if (count == 0U) return;
-  if (strncmp(fields[0], "PCM_", 4U) == 0)
-  {
-    ExecutePcm(fields, count, reply, reply_size);
-    return;
-  }
-
   if ((count == 1U) && (strcmp(fields[0], "INFO") == 0))
   {
     snprintf(reply, reply_size, "INFO,%lu,%lu,%lu,%u\n",

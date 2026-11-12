@@ -7,30 +7,28 @@ from PySide6.QtCore import QThread, Signal
 import serial
 from serial.tools import list_ports
 
-from .protocol import LineDecoder
-from .pcm_stream import AudioRequest, PcmSender
+from .protocol import LineDecoder, parse_fsr
 
 
 def available_ports() -> list[tuple[str, str]]:
-    return [(p.device, f"{p.device} — {p.description}") for p in list_ports.comports()]
+    return [(p.device, f"{p.device} â€” {p.description}") for p in list_ports.comports()]
 
 
 def command_payload(commands: list[str]) -> bytes:
     """Terminate damaged prior input before status probes or emergency stops.
 
     The firmware ignores empty lines. The leading newline allows recovery if
-    a previous packet's terminator was lost; it never retransmits PCM samples.
+    a previous packet's terminator was lost; empty lines are ignored by the firmware.
     """
-    recover = any(command == "STOP_ALL" or command.startswith(("PCM_STOP,", "PCM_STATUS,"))
-                  for command in commands)
+    recover = "STOP_ALL" in commands
     return (("\n" if recover else "") + "\n".join(commands) + "\n").encode("ascii")
 
 
 class SerialWorker(QThread):
+    sensor = Signal(object)
     connected = Signal()
     problem = Signal(str)
     message = Signal(str)
-    audio_state = Signal(str, bool, int)
 
     def __init__(self, port: str, baudrate: int = 115200, parent=None):
         super().__init__(parent)
@@ -38,11 +36,8 @@ class SerialWorker(QThread):
         self.baudrate = baudrate
         self.commands = Queue(maxsize=128)
         self.stopping = Event()
-        self.audio_stopping = Event()
 
     def send(self, commands: list[str]) -> bool:
-        if "STOP_ALL" in commands:
-            self.audio_stopping.set()
         try:
             self.commands.put_nowait(commands)
             return True
@@ -51,24 +46,11 @@ class SerialWorker(QThread):
             self.stop()
             return False
 
-    def play_audio(self, request: AudioRequest) -> bool:
-        """Queue immutable prepared PCM; serial access remains in run()."""
-        try:
-            self.commands.put_nowait(request)
-            return True
-        except Full:
-            self.audio_state.emit("Command queue full; debug playback not started", False, request.channel)
-            return False
-
-    def stop_audio(self):
-        self.audio_stopping.set()
-
     def stop(self):
         self.stopping.set()
 
     def run(self):
         decoder = LineDecoder()
-        audio = PcmSender(self.audio_state.emit)
         try:
             with serial.serial_for_url(self.port, baudrate=self.baudrate,
                                        timeout=0.01, write_timeout=0.25) as device:
@@ -78,16 +60,6 @@ class SerialWorker(QThread):
                         commands = self.commands.get_nowait()
                     except Empty:
                         commands = []
-                    if isinstance(commands, AudioRequest):
-                        try:
-                            audio.begin(commands)
-                        except ValueError as exc:
-                            self.audio_state.emit(str(exc), audio.request is not None, commands.channel)
-                        commands = []
-                    if self.audio_stopping.is_set():
-                        self.audio_stopping.clear()
-                        audio.stop()
-                    commands = list(commands) + audio.next_commands()
                     if commands:
                         payload = command_payload(commands)
                         if device.write(payload) != len(payload):
@@ -95,12 +67,13 @@ class SerialWorker(QThread):
                     for line in decoder.feed(device.read(min(device.in_waiting or 1, 4096))):
                         if not line:
                             continue
-                        audio.feed(line)
-                        if line.startswith("PCM_") and not line.startswith("PCM_INFO,"):
-                            continue
-                        # Sensor telemetry belongs to the standalone FSR viewer.
-                        # Drain these lines without forwarding them to the control UI.
                         fields = line.split(",")
+                        if len(fields) == 12:
+                            try:
+                                self.sensor.emit(parse_fsr(line))
+                            except ValueError:
+                                pass  # Discard malformed telemetry without disrupting control.
+                            continue
                         if line.startswith("SENSOR,") or (
                                 len(fields) in (4, 12) and fields[0].isdigit()):
                             continue
@@ -109,6 +82,3 @@ class SerialWorker(QThread):
                 device.write(command_payload(["STOP_ALL"]))
         except (serial.SerialException, OSError, ValueError) as exc:
             self.problem.emit(f"Serial connection ended: {exc}")
-        finally:
-            if audio.request is not None:
-                self.audio_state.emit("Debug PCM disconnected", False, audio.request.channel)
