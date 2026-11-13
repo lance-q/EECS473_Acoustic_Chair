@@ -50,6 +50,7 @@ UART_HandleTypeDef huart2;
 
 static uint32_t sample_seq = 0;
 static uint32_t next_sample_ms = 0;
+static uint32_t sample_phase = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -63,7 +64,17 @@ static void MX_USART2_UART_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
+static void ScheduleNextSample(void)
+{
+  /* Alternate 8, 8 and 9 ms so the average period is 1000/120 ms. */
+  next_sample_ms += 1000U / FSR_SAMPLE_RATE_HZ;
+  sample_phase += 1000U % FSR_SAMPLE_RATE_HZ;
+  if (sample_phase >= FSR_SAMPLE_RATE_HZ)
+  {
+    next_sample_ms++;
+    sample_phase -= FSR_SAMPLE_RATE_HZ;
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -129,7 +140,7 @@ if ((int32_t)(now - next_sample_ms) < 0)
     continue;
 }
 
-next_sample_ms += 50U;   // Acquire at 20 samples per second.
+ScheduleNextSample();
 
 FSR_CaptureAndSend(&huart2, sample_seq++);
 
@@ -138,7 +149,9 @@ now = HAL_GetTick();
 
 if ((int32_t)(now - next_sample_ms) >= 0)
 {
-    next_sample_ms = now + 50U;
+    next_sample_ms = now;
+    sample_phase = 0;
+    ScheduleNextSample();
 }
     /* USER CODE END WHILE */
 

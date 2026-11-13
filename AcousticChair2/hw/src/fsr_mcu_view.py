@@ -1,10 +1,13 @@
 from pathlib import Path
 from datetime import datetime
 from collections import deque
+from bisect import bisect_left
+import binascii
 import csv
 import json
 import os
 import queue
+import struct
 import threading
 import time
 
@@ -12,8 +15,17 @@ import numpy as np
 import matplotlib.pyplot as plt
 import serial
 
-PORT = "COM7"
+from fsr_breath_estimator import (WINDOW_SECONDS as PERIODIC_WINDOW_S,
+                                  UPDATE_SECONDS as PERIODIC_UPDATE_S,
+                                  estimate_channel, fuse_channels)
+
+PORT = "COM4"
 BAUD = 115200
+CHANNEL_PINS = ("PA0", "PA4")
+SAMPLE_RATE_HZ = 120
+MIN_SAMPLE_INTERVAL_MS = 5
+MAX_SAMPLE_INTERVAL_MS = 12
+PLOT_REFRESH_S = 0.2
 FILTER_LABEL = "BW4 0.4 Hz"  # Display only; the MCU controls the filter.
 MATCH_WINDOW_S = 0.8  # Maximum peak-time separation between different sensors.
 DETECTOR_LOOKAHEAD_S = 0.65  # MCU needs about 0.5 s to confirm a local maximum.
@@ -22,6 +34,46 @@ RATE_WINDOW_S = 30.0
 RATE_MIN_OBSERVATION_S = 15.0
 LIVE_WINDOW_S = 30.0
 FIELDS = "channel,seq,t_ms,raw_adc,ok,filtered_milli,postguard_milli,movement,peak,bpm_milli,peak_t_ms,peak_value_milli".split(",")
+FRAME_MAGIC = b"\xa5\x5a"
+FRAME_VERSION = 1
+# Each channel carries tick, raw, flags, filtered, guarded, BPM, peak tick and peak value.
+FRAME_STRUCT = struct.Struct("<2sBI" + "IHBiiiIi" * 2 + "H")
+
+
+class FrameDecoder:
+    """Resynchronize on the frame header and reject packets with an invalid CRC."""
+
+    def __init__(self):
+        self.pending = bytearray()
+        self.rejected = 0
+
+    def feed(self, chunk):
+        self.pending.extend(chunk)
+        rows = []
+        while True:
+            start = self.pending.find(FRAME_MAGIC)
+            if start < 0:
+                # Keep a possible first magic byte for the next read.
+                self.pending[:] = self.pending[-1:] if self.pending.endswith(FRAME_MAGIC[:1]) else b""
+                break
+            if start:
+                del self.pending[:start]
+            if len(self.pending) < FRAME_STRUCT.size:
+                break
+            packet = bytes(self.pending[:FRAME_STRUCT.size])
+            values = FRAME_STRUCT.unpack(packet)
+            if values[1] != FRAME_VERSION or binascii.crc_hqx(packet[:-2], 0xffff) != values[-1]:
+                self.rejected += 1
+                del self.pending[0]
+                continue
+            del self.pending[:FRAME_STRUCT.size]
+            seq = values[2]
+            for channel in (1, 2):
+                offset = 3 + (channel - 1) * 8
+                tick, raw, flags, filt, guard, bpm, peak_tick, peak_value = values[offset:offset + 8]
+                rows.append([channel, seq, tick, raw, flags & 1, filt, guard,
+                             (flags >> 1) & 1, (flags >> 2) & 1, bpm, peak_tick, peak_value])
+        return rows
 
 
 class Fusion:
@@ -49,21 +101,24 @@ class Fusion:
 
 
 class Recording:
-    def __init__(self, event_writer, rate_writer):
+    def __init__(self, event_writer, rate_writer, periodic_writer=None):
         self.event_writer, self.rate_writer = event_writer, rate_writer
+        self.periodic_writer = periodic_writer
         self.samples = [[], []]
         self.peaks = [[], []]
-        self.events, self.rates = [], []
+        self.events, self.rates, self.periodic_rates = [], [], []
         self.epoch = -1
         self.origin = None
         self.previous = [None, None]
         self.latest = [None, None]
+        self.recent_ticks = [deque(maxlen=2 * SAMPLE_RATE_HZ) for _ in range(2)]
         self.quality = deque()
         self.fusion = Fusion()
         self.rate_events = deque()
         self.rate_start = None
         self.now = 0.0
         self.last_rate_time = -1.0
+        self.last_periodic_time = -1.0
 
     def ingest(self, row):
         ch, seq, tick, raw, ok, filt, guard, move, peak, bpm, peak_tick, peak_value = row
@@ -74,24 +129,31 @@ class Recording:
             self.origin = tick
             self.previous = [None, None]
             self.latest = [None, None]
+            for ticks in self.recent_ticks:
+                ticks.clear()
             self.quality.clear()
             self.fusion = Fusion()
             self.rate_events.clear()
             self.rate_start = None
             self.last_rate_time = -1.0
+            self.last_periodic_time = -1.0
             prev = None
         if prev and seq == prev[0]:
             return
         t = (tick - self.origin) / 1000.0
-        gap = prev is not None and (seq != prev[0] + 1 or not 45 <= tick - prev[1] <= 55)
+        gap = prev is not None and (seq != prev[0] + 1 or not MIN_SAMPLE_INTERVAL_MS <= tick - prev[1] <= MAX_SAMPLE_INTERVAL_MS)
         prior_times = [s[0] for s in self.latest if s is not None]
         if prior_times and t - max(prior_times) > 0.15:
             self.quality.append((max(prior_times) + 0.15, False))
         if gap:
-            self.samples[i].append((self.epoch, t, np.nan, np.nan))
+            self.samples[i].append((self.epoch, t, np.nan, np.nan, np.nan))
         self.samples[i].append((self.epoch, t, filt / 1000 if ok else np.nan,
-                                float(move) if ok else np.nan))
+                                float(move) if ok else np.nan, raw if ok else np.nan))
         usable = bool(ok and not move and not gap)
+        if gap or not ok:
+            self.recent_ticks[i].clear()
+        if ok:
+            self.recent_ticks[i].append(tick)
         self.latest[i] = (t, usable)
         self.previous[i] = (seq, tick)
         self.now = max(s[0] for s in self.latest if s is not None)
@@ -106,7 +168,33 @@ class Recording:
                     for s in self.latest)
         self.quality.append((self.now, valid))
 
+    def _advance_periodic_rate(self):
+        if self.now < PERIODIC_WINDOW_S or (self.last_periodic_time >= 0 and
+                self.now - self.last_periodic_time < PERIODIC_UPDATE_S):
+            return
+        self.last_periodic_time = self.now
+        estimates = []
+        for i in range(2):
+            rows = self.samples[i][bisect_left(self.samples[i],
+                                               (self.epoch, self.now - PERIODIC_WINDOW_S)):]
+            if not rows or self.latest[i] is None or self.now - self.latest[i][0] > 0.15:
+                estimates.append(estimate_channel([], []))
+            else:
+                data = np.asarray(rows)
+                estimates.append(estimate_channel(data[:, 1], data[:, 4], data[:, 3]))
+        result = fuse_channels(*estimates)
+        value = np.nan if result.bpm is None else result.bpm
+        row = (self.epoch, self.now, value, result.quality, result.source,
+               np.nan if estimates[0].bpm is None else estimates[0].bpm,
+               estimates[0].quality, estimates[0].reason,
+               np.nan if estimates[1].bpm is None else estimates[1].bpm,
+               estimates[1].quality, estimates[1].reason)
+        self.periodic_rates.append(row)
+        if self.periodic_writer is not None:
+            self.periodic_writer.writerow(row)
+
     def advance(self):
+        self._advance_periodic_rate()
         for event in self.fusion.advance(self.now):
             self.events.append((self.epoch,) + event)
             self.event_writer.writerow((self.epoch,) + event)
@@ -151,41 +239,59 @@ def draw(axes, record, full=False, stale=False):
         ax.grid(alpha=.25)
         ax.set_xlim(lo, hi)
     for i in range(2):
-        rows = [r for r in record.samples[i] if r[0] == epoch and r[1] >= lo]
-        peaks = [r for r in record.peaks[i] if r[0] == epoch and r[1] >= lo]
+        rows = record.samples[i][bisect_left(record.samples[i], (epoch, lo)):]
+        peaks = record.peaks[i][bisect_left(record.peaks[i], (epoch, lo)):]
+        raw_ax, filtered_ax = axes[2 * i], axes[2 * i + 1]
         if rows:
             a = np.asarray(rows)
-            axes[i].plot(a[:, 1], a[:, 2], lw=.9, label="Filtered ADC")
+            raw_ax.plot(a[:, 1], a[:, 4], lw=.9, label="Raw ADC")
+            filtered_ax.plot(a[:, 1], a[:, 2], lw=.9, label="Filtered ADC")
             moving = a[:, 3] == 1
-            axes[i].plot(a[moving, 1], a[moving, 2], ".", color="orange", label="Movement")
+            filtered_ax.plot(a[moving, 1], a[moving, 2], ".", color="orange", label="Movement")
         if peaks:
             p = np.asarray(peaks)
-            axes[i].plot(p[:, 1], p[:, 2], "rx", label="Detected peak")
-        axes[i].set(title=f"FSR{i+1} / PA{i} | {FILTER_LABEL}", ylabel="ADC counts")
+            filtered_ax.plot(p[:, 1], p[:, 2], "rx", label="Detected peak")
+        ticks = record.recent_ticks[i]
+        measured = ((len(ticks) - 1) * 1000 / (ticks[-1] - ticks[0])
+                    if len(ticks) > 1 and ticks[-1] > ticks[0] else None)
+        rate_text = f"{measured:.1f} Hz" if measured is not None and not stale else "-- Hz"
+        raw_ax.set(title=f"FSR{i+1} / {CHANNEL_PINS[i]} | Raw ADC | {rate_text}", ylabel="ADC counts")
+        filtered_ax.set(title=f"FSR{i+1} / {CHANNEL_PINS[i]} | {FILTER_LABEL}", ylabel="ADC counts")
         if rows:
-            axes[i].legend(loc="upper left", fontsize=8)
-    events = [e for e in record.events if e[0] == epoch and e[1] >= lo]
+            raw_ax.legend(loc="upper left", fontsize=8)
+            filtered_ax.legend(loc="upper left", fontsize=8)
+    events = record.events[bisect_left(record.events, (epoch, lo)):]
     xs, ys = [lo], [0]
     for _, t, source, _, _ in events:
         xs.extend([t, t, t + .05, t + .05])
         ys.extend([0, 1, 1, 0])
-        axes[2].annotate(source, (t, 1), fontsize=7, xytext=(0, 3), textcoords="offset points")
+        axes[4].annotate(source, (t, 1), fontsize=7, xytext=(0, 3), textcoords="offset points")
     xs.append(hi)
     ys.append(0)
-    axes[2].plot(xs, ys, color="tab:purple", lw=1)
-    axes[2].axvspan(max(lo, record.now - FUSION_DELAY_S), hi, color="gray", alpha=.15)
-    axes[2].set(ylim=(-.1, 1.4), yticks=[0, 1], ylabel="OR detection",
+    axes[4].plot(xs, ys, color="tab:purple", lw=1)
+    axes[4].axvspan(max(lo, record.now - FUSION_DELAY_S), hi, color="gray", alpha=.15)
+    axes[4].set(ylim=(-.1, 1.4), yticks=[0, 1], ylabel="OR detection",
                 title="Merged breaths: 1 / 2 / 1+2 | Gray: awaiting confirmation")
-    rates = [r for r in record.rates if r[0] == epoch and r[1] >= lo]
-    value = "--"
+    rates = record.rates[bisect_left(record.rates, (epoch, lo)):]
+    periodic = record.periodic_rates[bisect_left(record.periodic_rates, (epoch, lo)):]
+    value, source = "--", "waiting for 30 s"
     if rates:
         a = np.asarray(rates)
-        axes[3].plot(a[:, 1], a[:, 2], color="tab:green")
-        if np.isfinite(a[-1, 2]) and not stale:
-            value = f"{a[-1, 2]:.1f}"
-    axes[3].set(title=f"OR respiration rate: {value} /min | Rolling 30 s; minimum 15 s",
+        axes[5].plot(a[:, 1], a[:, 2], color="gray", alpha=.6, lw=.8, label="Previous OR count")
+    if periodic:
+        x = [r[1] for r in periodic]
+        y = [r[2] for r in periodic]
+        axes[5].plot(x, y, color="tab:green", lw=1.3, label="Periodic estimate")
+        source = periodic[-1][4]
+        if np.isfinite(periodic[-1][2]) and not stale:
+            value = f"{periodic[-1][2]:.1f}"
+        elif stale:
+            source = "no UART data"
+    axes[5].set(title=f"Periodic breathing estimate: {value} /min | {source} | 30 s window (experimental)",
                 xlabel="Board time in current epoch (s)", ylabel="Breaths/min")
-    axes[3].set_ylim(bottom=0)
+    if rates or periodic:
+        axes[5].legend(loc="upper left", fontsize=8)
+    axes[5].set_ylim(bottom=0)
 
 
 def main():
@@ -203,31 +309,17 @@ def main():
                 writer = csv.writer(out)
                 writer.writerow(FIELDS)
                 port.reset_input_buffer()
-                pending = b""
-                synchronized = False
+                decoder = FrameDecoder()
                 flushed = time.monotonic()
                 while not stop.is_set():
-                    pending += port.read(max(1, min(port.in_waiting, 4096)))
-                    while b"\n" in pending:
-                        packet, pending = pending.split(b"\n", 1)
-                        if not synchronized:
-                            synchronized = True
-                            continue
-                        try:
-                            row = list(map(int, packet.decode("ascii").strip().split(",")))
-                            if len(row) != 12 or row[0] not in (1, 2) or any(row[i] not in (0, 1) for i in (4, 7, 8)):
-                                raise ValueError
-                        except (ValueError, UnicodeDecodeError):
-                            status["bad"] += 1
-                            continue
+                    chunk = port.read(max(1, min(port.in_waiting, 4096)))
+                    for row in decoder.feed(chunk):
                         writer.writerow(row)
                         status["rows"] += 1
                         status["last"] = time.monotonic()
                         # Stop explicitly rather than silently lose live detections.
                         updates.put(row, timeout=1)
-                    if len(pending) > 4096:
-                        pending = b""
-                        synchronized = False
+                    status["bad"] = decoder.rejected
                     if time.monotonic() - flushed > 1:
                         out.flush()
                         flushed = time.monotonic()
@@ -243,15 +335,21 @@ def main():
         except (EOFError, OSError):
             pass
 
-    fig, axes = plt.subplots(4, 1, figsize=(13, 11), sharex=True,
-                             gridspec_kw={"height_ratios": [2, 2, 1, 1]})
+    fig, axes = plt.subplots(6, 1, figsize=(13, 13), sharex=True,
+                             gridspec_kw={"height_ratios": [2, 2, 2, 2, 1, 1]})
     fig.canvas.mpl_connect("key_press_event", lambda e: stop.set() if e.key in ("enter", "return") else None)
     fig.canvas.mpl_connect("close_event", lambda e: stop.set())
-    with (folder / "merged_events.csv").open("w", newline="") as eo, (folder / "rate.csv").open("w", newline="") as ro:
-        ew, rw = csv.writer(eo), csv.writer(ro)
+    with (folder / "merged_events.csv").open("w", newline="") as eo, (folder / "rate.csv").open("w", newline="") as ro, (folder / "periodic_rate.csv").open("w", newline="") as po:
+        ew, rw, pw = csv.writer(eo), csv.writer(ro), csv.writer(po)
         ew.writerow(["epoch", "event_s", "source", "fsr1_peak_s", "fsr2_peak_s"])
         rw.writerow(["epoch", "time_s", "breaths_per_min"])
-        record = Recording(ew, rw)
+        pw.writerow(["epoch", "time_s", "breaths_per_min", "quality", "source",
+                     "fsr1_bpm", "fsr1_quality", "fsr1_status",
+                     "fsr2_bpm", "fsr2_quality", "fsr2_status"])
+        record = Recording(ew, rw, pw)
+        draw(axes, record, stale=True)
+        fig.suptitle("NO UART DATA")
+        fig.tight_layout()
         worker = threading.Thread(target=receive, daemon=True)
         worker.start()
         threading.Thread(target=keyboard, daemon=True).start()
@@ -268,10 +366,10 @@ def main():
                 stale = time.monotonic() - status["last"] > 1
                 draw(axes, record, stale=stale)
                 fig.suptitle("NO UART DATA" if stale else "Dual FSR: timestamp-based OR fusion")
-                fig.tight_layout()
-                plt.pause(.15)
+                plt.pause(PLOT_REFRESH_S)
                 eo.flush()
                 ro.flush()
+                po.flush()
         except KeyboardInterrupt:
             stop.set()
         finally:
@@ -289,13 +387,13 @@ def main():
             fig.savefig(folder / "last_window.png", dpi=160)
             plt.close(fig)
     if record.epoch >= 0:
-        final_fig, final_axes = plt.subplots(4, 1, figsize=(14, 11), sharex=True,
-                                            gridspec_kw={"height_ratios": [2, 2, 1, 1]})
+        final_fig, final_axes = plt.subplots(6, 1, figsize=(14, 13), sharex=True,
+                                            gridspec_kw={"height_ratios": [2, 2, 2, 2, 1, 1]})
         draw(final_axes, record, full=True)
         final_fig.suptitle("Completed recording (latest board epoch)")
         final_fig.tight_layout()
         final_fig.savefig(folder / "full_recording.png", dpi=180)
-        print(f"Saved {status['rows']} samples; rejected {status['bad']} lines. {folder}")
+        print(f"Saved {status['rows']} samples; rejected {status['bad']} frames. {folder}")
         if status["error"]:
             print(f"Capture error: {status['error']}")
         plt.show()
