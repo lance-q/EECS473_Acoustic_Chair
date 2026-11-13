@@ -179,7 +179,7 @@ STM32_Programmer_CLI -c port=SWD mode=UR reset=HWrst freq=100 `
 The current signal chain is:
 
 ```text
-NUCLEO-L432KC -- I2C1 + LDAC --> MCP4728 DAC
+NUCLEO-L432KC -- I2C3 + LDAC --> MCP4728 DAC
 MCP4728 VOUT A/B/C/D --> MAX9744 amplifier analog inputs --> transducers
 ```
 
@@ -192,8 +192,8 @@ names**, not connector-position numbers.
 
 | NUCLEO signal | MCP4728 connection | Firmware use |
 | --- | --- | --- |
-| PB6 | SCL | I2C1 serial clock |
-| PB7 | SDA | I2C1 serial data |
+| A6 / PA7 | SCL | I2C3 serial clock |
+| D12 / PB4 | SDA | I2C3 serial data |
 | PA1 | LDAC | Firmware pulses low after each completed DAC transfer |
 | GND | VSS / GND | Common signal reference |
 | Compatible DAC supply | VDD / board power input | Actual breakout supply voltage still needs confirmation |
@@ -201,12 +201,26 @@ names**, not connector-position numbers.
 The driver expects the MCP4728 **7-bit I2C address `0x60`**. Its address must
 match `MCP4728_DEFAULT_ADDRESS` in `hw/inc/mcp4728.h`.
 
-SCL/SDA require pull-ups; the firmware configures these pins with
-`GPIO_NOPULL`. Check the breakout's existing pull-ups and their voltage before
-adding any. Keep the DAC and MCU logic levels compatible. See the
+The hardware I2C3 assignment is **A6 = SCL, D12 = SDA**. This is the reverse
+of the temporary software-I2C scope test; swap those two wires when migrating.
+DMA transmission uses DMA1 Channel 2, request 3, and the I2C3 event/error interrupts.
+The desktop commands, DAC addresses, output-channel mapping, and PA1 LDAC stay the same.
+
+SCL/SDA use open-drain outputs with internal pull-ups enabled (`GPIO_PULLUP`).
+At the configured 400 kHz bus rate, use suitable external pull-ups and check the
+actual rise time; internal pull-ups alone may be too weak. Keep the DAC and MCU
+logic levels compatible. See the
 [Microchip MCP4728 datasheet](https://ww1.microchip.com/downloads/aemDocuments/documents/OTH/ProductDocuments/DataSheets/22187E.pdf)
 for the electrical and pull-up requirements. The firmware drives LDAC through
 PA1; connect it as shown rather than leaving it floating.
+
+One DAC is updated at 4 kHz (250 us per frame). A frame contains its address and
+eight data bytes, requiring at least 81 I2C clocks, about 203 us at 400 kHz.
+The timer rate is derived from `TRANSDUCER_SAMPLE_RATE_HZ`; additional DACs
+reduce the rate according to `TRANSDUCER_TRANSFER_SLOTS`. The maximum supported
+frequency remains 500 Hz for a single DAC.
+The waveform/DAC modules and HAL drivers are compiled with `-O2`, including in
+Debug builds, to meet the 250 us DMA deadline. Debug symbols are retained.
 
 ### MCP4728 to MAX9744 amplifiers
 
