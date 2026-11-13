@@ -113,6 +113,15 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+
+    if (is_left_snoring) {
+        AirControl_TriggerChannel(0); 
+    }
+    
+    if (is_right_snoring) {
+        AirControl_TriggerChannel(1); 
+    }
+    
     AirControl_Update();
     
     /* USER CODE END WHILE */

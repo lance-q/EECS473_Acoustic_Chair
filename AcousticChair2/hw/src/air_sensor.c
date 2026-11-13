@@ -3,7 +3,7 @@
 #include <string.h>
 #include <stdio.h>
 extern UART_HandleTypeDef huart2;
-
+//1112
 typedef struct {
     GPIO_TypeDef *dp, *cp, *ip, *ep;
     uint16_t d, c, in, ex;
@@ -95,9 +95,19 @@ void AirControl_Init(void)
     memset(channels,0,sizeof(channels));
     uint32_t now=HAL_GetTick();
     for(uint32_t i=0;i<AIR_CHANNELS;i++) {
-        channels[i].want_inflate=true;
+        channels[i].want_inflate=false; //dont auto inflate on boot
         channels[i].last_read=now;
         settle(i,now);
+    }
+}
+//trigger to start inflate then deflate cycle
+void AirControl_TriggerChannel(uint32_t channel)
+{
+    if(channel < AIR_CHANNELS) {
+        Channel *s = &channels[channel];
+        if(!s->want_inflate) {
+            s->want_inflate = true;
+        }
     }
 }
 const AirStatus *AirControl_Status(uint32_t i)
@@ -115,7 +125,7 @@ static void consume(uint32_t i,float p,uint32_t now)
         }
         if(!s->holding) {s->holding=true;s->hold_since=now;}
         if((uint32_t)(now-s->hold_since)>=HIGH_PRESSURE_HOLD_MS) {
-            s->want_inflate=false; settle(i,now);
+            deflate(i,now); // target reached and held, immediately trigger standard deflation
         }
     } else if(s->status.state==AIR_LOW_CONFIRM) {
         if(p>REINFLATE_PRESSURE_KPA) {settle(i,now);return;}
@@ -130,15 +140,18 @@ static void consume(uint32_t i,float p,uint32_t now)
         float average=s->sum/s->count;
         s->count=0;
         if(s->high-s->low>PRESSURE_STABLE_RANGE_KPA)return;
-        if(average<=REINFLATE_PRESSURE_KPA && p<=REINFLATE_PRESSURE_KPA) {
-            s->status.state=AIR_LOW_CONFIRM;s->hold_since=now;
-        } else if(s->want_inflate) {
-            /* Startup/fault recovery observes the high hold while closed. */
-            if(average>=TARGET_PRESSURE_KPA) {
-                s->status.state=AIR_INFLATE;s->holding=false;
+
+        if(s->want_inflate){
+            if(average>=TARGET_PRESSURE_KPA){
+                s->status.state=AIR_INFLATE; s->holding=false;
                 consume(i,p,now);
-            } else inflate(i);
-        } else deflate(i,now);
+            } else {
+                inflate(i);
+            }
+        } else {
+            close_both(i);
+        }
+
     }
 }
 void AirControl_Update(void)
