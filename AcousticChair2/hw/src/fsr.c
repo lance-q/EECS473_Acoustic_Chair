@@ -1,28 +1,35 @@
 #include "fsr.h"
-#include <stdio.h>
 #include <string.h>
 #include <math.h>
+/* Fourth-order Butterworth low-pass, 0.4 Hz cutoff at 120 samples/s. */
 static const float sos[2][6] = {
-    {1.329372889875e-05f, 2.658745779751e-05f, 1.329372889875e-05f, 1.000000000000e+00f, -1.778313488139e+00f, 7.924474718329e-01f},
-    {1.000000000000e+00f, 2.000000000000e+00f, 1.000000000000e+00f, 1.000000000000e+00f, -1.893415601023e+00f, 9.084644129493e-01f}
+    {1.170289825342e-08f, 2.340579650685e-08f, 1.170289825342e-08f, 1.000000000000e+00f, -1.961607646507e+00f, 9.620379538530e-01f},
+    {1.000000000000e+00f, 2.000000000000e+00f, 1.000000000000e+00f, 1.000000000000e+00f, -1.983663657334e+00f, 9.840988029895e-01f}
 };
 static const float initial_state[2][2] = {
-    {3.748909252800e-03f, -2.968054512471e-03f},
-    {9.962377970183e-01f, -9.047022099676e-01f}
+    {1.087747108605e-04f, -1.046449560012e-04f},
+    {9.998912135865e-01f, -9.839900165760e-01f}
 };
 
 static ADC_HandleTypeDef *adc;
 typedef struct {
-    float state[2][2], history[10], window[21];
-    uint32_t times[21];
+    float state[2][2], history[FSR_HISTORY_SAMPLES], window[FSR_PEAK_WINDOW_SAMPLES];
+    uint32_t times[FSR_PEAK_WINDOW_SAMPLES];
     uint32_t previous_time, last_peak;
     unsigned history_index, window_count;
     float safe_value, bpm;
     uint8_t initialized, have_peak;
-} FSR; 
-static FSR sensors[2]; // Two sensors we have
+} FSR_State;
+static FSR_State sensors[2];
 
-static void resetFSR(FSR *fsr)
+typedef struct {
+    uint32_t stamp, peak_stamp;
+    uint16_t raw;
+    uint8_t flags;
+    int32_t filtered_milli, guarded_milli, bpm_milli, peak_value_milli;
+} FSR_Sample;
+
+static void ResetDetector(FSR_State *fsr)
 {
     fsr->window_count=0;
     fsr->have_peak=0;
@@ -34,7 +41,7 @@ void FSR_Init(ADC_HandleTypeDef *hadc)
     memset(sensors,0,sizeof(sensors));
     for(unsigned i=0;i<2;i++)resetFSR(&sensors[i]);
 }
-static float Filter(FSR *fsr, float input)
+static float Filter(FSR_State *fsr, float input)
 {   // Pass through two stage of filters
     for(unsigned stage=0; stage<2; stage++) {
         float output=sos[stage][0]*input+fsr->state[stage][0];
@@ -44,9 +51,9 @@ static float Filter(FSR *fsr, float input)
     }
     return input;
 }
-static void CaptureChannel(UART_HandleTypeDef *uart,uint32_t seq,unsigned channel)
+static void CaptureChannel(unsigned channel, FSR_Sample *sample)
 {
-    FSR *fsr = &sensors[channel];
+    FSR_State *fsr = &sensors[channel];
     ADC_ChannelConfTypeDef config={0};
 
     config.Channel=channel==0 ? ADC_CHANNEL_5 : ADC_CHANNEL_9; // PA0 & PA4
@@ -75,63 +82,49 @@ static void CaptureChannel(UART_HandleTypeDef *uart,uint32_t seq,unsigned channe
         resetFSR(fsr);
     }
     else {
-        uint32_t interval=stamp - fsr->previous_time;
-        if(!fsr->initialized || interval<45U || interval>55U) {
-            for(unsigned stage=0; stage<2; stage++){
-                for(unsigned j=0; j<2; j++){
-                    fsr->state[stage][j]=initial_state[stage][j]*raw;
-                }
-            }
-                
-            for(unsigned j=0;j<10;j++){
-                fsr->history[j]=(float)raw;
-            }
+        uint32_t interval=stamp-fsr->previous_time;
+        if(!fsr->initialized || interval<FSR_INTERVAL_MIN_MS || interval>FSR_INTERVAL_MAX_MS) {
+            for(unsigned stage=0;stage<2;stage++)
+                for(unsigned j=0;j<2;j++)fsr->state[stage][j]=initial_state[stage][j]*raw;
+            for(unsigned j=0;j<FSR_HISTORY_SAMPLES;j++)fsr->history[j]=(float)raw;
             fsr->history_index=0;
             fsr->safe_value=(float)raw;
-            resetFSR(fsr);
+            ResetDetector(fsr);
             fsr->initialized=1;
         }
         fsr->previous_time=stamp;
-        filtered=Filter(fsr, (float)raw);
-        movement=fabsf(filtered - fsr->history[fsr->history_index]) > FSR_MOVEMENT_THRESHOLD;
+        filtered=Filter(fsr,(float)raw);
+        movement=fabsf(filtered-fsr->history[fsr->history_index])>FSR_MOVEMENT_THRESHOLD;
         fsr->history[fsr->history_index]=filtered;
-        fsr->history_index=(fsr->history_index+1)%10;
-
-        if(!movement){
-            fsr->safe_value=filtered;
-        }
+        fsr->history_index=(fsr->history_index+1)%FSR_HISTORY_SAMPLES;
+        if(!movement)fsr->safe_value=filtered;
         guarded=fsr->safe_value;
-        if(movement){
-            resetFSR(fsr);
-        }
+        if(movement)ResetDetector(fsr);
         else {
-            if(fsr->have_peak && (uint32_t)(stamp - fsr->last_peak)>=15500U){
-                resetFSR(fsr);
-            }
-            if(fsr->window_count==21) {
-                memmove(fsr->window,fsr->window+1,20*sizeof(float));
-                memmove(fsr->times,fsr->times+1,20*sizeof(uint32_t));
-                fsr->window_count=20;
+            if(fsr->have_peak && (uint32_t)(stamp-fsr->last_peak)>=15500U) ResetDetector(fsr);
+            if(fsr->window_count==FSR_PEAK_WINDOW_SAMPLES) {
+                memmove(fsr->window,fsr->window+1,(FSR_PEAK_WINDOW_SAMPLES-1U)*sizeof(float));
+                memmove(fsr->times,fsr->times+1,(FSR_PEAK_WINDOW_SAMPLES-1U)*sizeof(uint32_t));
+                fsr->window_count=FSR_PEAK_WINDOW_SAMPLES-1U;
             }
             fsr->window[fsr->window_count]=guarded;
             fsr->times[fsr->window_count]=stamp;
             fsr->window_count++;
-            if(fsr->window_count==21) {
-                float center=fsr->window[10];
-                float left=fsr->window[0];
-                float right=fsr->window[11];
+            if(fsr->window_count==FSR_PEAK_WINDOW_SAMPLES) {
+                float center=fsr->window[FSR_PEAK_RADIUS_SAMPLES], left=fsr->window[0],
+                      right=fsr->window[FSR_PEAK_RADIUS_SAMPLES+1U];
                 unsigned maximum=1;
-                for(unsigned j=0;j<21;j++) {
-                    if(j!=10 && fsr->window[j]>=center)maximum=0;
-                    if(j<10 && fsr->window[j]<left)left=fsr->window[j];
-                    if(j>10 && fsr->window[j]<right)right=fsr->window[j];
+                for(unsigned j=0;j<FSR_PEAK_WINDOW_SAMPLES;j++) {
+                    /* Select the last sample of a flat peak at high sample rates. */
+                    if((j<FSR_PEAK_RADIUS_SAMPLES && fsr->window[j]>center) ||
+                       (j>FSR_PEAK_RADIUS_SAMPLES && fsr->window[j]>=center))maximum=0;
+                    if(j<FSR_PEAK_RADIUS_SAMPLES && fsr->window[j]<left)left=fsr->window[j];
+                    if(j>FSR_PEAK_RADIUS_SAMPLES && fsr->window[j]<right)right=fsr->window[j];
                 }
-                uint32_t distance=fsr->times[10]-fsr->last_peak;
+                uint32_t distance=fsr->times[FSR_PEAK_RADIUS_SAMPLES]-fsr->last_peak;
                 if(maximum && center-left>=FSR_MIN_LOCAL_HEIGHT && center-right>=FSR_MIN_LOCAL_HEIGHT &&
                    (!fsr->have_peak || distance>800U)) {
-                    peak=1;
-                    peak_stamp=fsr->times[10];
-                    peak_value=center;
+                    peak=1;peak_stamp=fsr->times[FSR_PEAK_RADIUS_SAMPLES];peak_value=center;
                     if(fsr->have_peak && distance<15000U) {
                         float instant=60000.0f/distance;
                         fsr->bpm=fsr->bpm<0 ? instant : .7f*fsr->bpm+.3f*instant;
@@ -141,20 +134,63 @@ static void CaptureChannel(UART_HandleTypeDef *uart,uint32_t seq,unsigned channe
             }
         }
     }
-    // Fixed-point fields avoid printf floating-point linker dependencies. 
-    char message[192];
-    int length=snprintf(message,sizeof(message),
-        "%u,%lu,%lu,%lu,%u,%ld,%ld,%u,%u,%ld,%lu,%ld\r\n",
-        channel+1,(unsigned long)seq,(unsigned long)stamp,(unsigned long)raw,ok,
-        (long)lroundf(filtered*1000),(long)lroundf(guarded*1000),movement,peak,
-        fsr->bpm<0 ? -1L : (long)lroundf(fsr->bpm*1000),
-        (unsigned long)peak_stamp,(long)lroundf(peak_value*1000));
-    if(length>0 && length<(int)sizeof(message))
-        HAL_UART_Transmit(uart,(uint8_t*)message,(uint16_t)length,20);
+    sample->stamp=stamp;
+    sample->raw=(uint16_t)raw;
+    sample->flags=(uint8_t)(ok | (movement << 1) | (peak << 2));
+    sample->filtered_milli=(int32_t)lroundf(filtered*1000);
+    sample->guarded_milli=(int32_t)lroundf(guarded*1000);
+    sample->bpm_milli=fsr->bpm<0 ? -1 : (int32_t)lroundf(fsr->bpm*1000);
+    sample->peak_stamp=peak_stamp;
+    sample->peak_value_milli=(int32_t)lroundf(peak_value*1000);
+}
+
+static void PutU16(uint8_t **out, uint16_t value)
+{
+    *(*out)++=(uint8_t)value;
+    *(*out)++=(uint8_t)(value >> 8);
+}
+
+static void PutU32(uint8_t **out, uint32_t value)
+{
+    PutU16(out,(uint16_t)value);
+    PutU16(out,(uint16_t)(value >> 16));
+}
+
+/* CRC-16/CCITT-FALSE, covering the header and payload. */
+static uint16_t FrameCrc(const uint8_t *data, unsigned length)
+{
+    uint16_t crc=0xffffU;
+    while(length--) {
+        crc^=(uint16_t)*data++ << 8;
+        for(unsigned bit=0;bit<8;bit++)
+            crc=(uint16_t)((crc & 0x8000U) ? (crc << 1) ^ 0x1021U : crc << 1);
+    }
+    return crc;
 }
 
 void FSR_CaptureAndSend(UART_HandleTypeDef *uart,uint32_t seq)
 {
-    CaptureChannel(uart,seq,0);
-    CaptureChannel(uart,seq,1);
+    FSR_Sample samples[2];
+    CaptureChannel(0,&samples[0]);
+    CaptureChannel(1,&samples[1]);
+
+    /* Little-endian frame: magic, version, sequence, two 27-byte samples, CRC. */
+    uint8_t frame[2U+1U+4U+2U*27U+2U], *out=frame;
+    *out++=0xa5U;
+    *out++=0x5aU;
+    *out++=1U;
+    PutU32(&out,seq);
+    for(unsigned i=0;i<2;i++) {
+        PutU32(&out,samples[i].stamp);
+        PutU16(&out,samples[i].raw);
+        *out++=samples[i].flags;
+        PutU32(&out,(uint32_t)samples[i].filtered_milli);
+        PutU32(&out,(uint32_t)samples[i].guarded_milli);
+        PutU32(&out,(uint32_t)samples[i].bpm_milli);
+        PutU32(&out,samples[i].peak_stamp);
+        PutU32(&out,(uint32_t)samples[i].peak_value_milli);
+    }
+    uint16_t crc=FrameCrc(frame,(unsigned)(out-frame));
+    PutU16(&out,crc);
+    HAL_UART_Transmit(uart,frame,(uint16_t)(out-frame),20);
 }
