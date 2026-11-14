@@ -29,17 +29,18 @@ typedef struct {
     int32_t filtered_milli, guarded_milli, bpm_milli, peak_value_milli;
 } FSR_Sample;
 
-static void ResetDetector(FSR_State *fsr)
+static void resetFSR(FSR_State *fsr)
 {
     fsr->window_count=0;
     fsr->have_peak=0;
     fsr->bpm=-1.0f;
 }
+
 void FSR_Init(ADC_HandleTypeDef *hadc)
 {
     adc=hadc;
     memset(sensors,0,sizeof(sensors));
-    for(unsigned i=0;i<2;i++)resetFSR(&sensors[i]);
+    for(unsigned i=0;i<2;i++) resetFSR(&sensors[i]);
 }
 static float Filter(FSR_State *fsr, float input)
 {   // Pass through two stage of filters
@@ -89,7 +90,7 @@ static void CaptureChannel(unsigned channel, FSR_Sample *sample)
             for(unsigned j=0;j<FSR_HISTORY_SAMPLES;j++)fsr->history[j]=(float)raw;
             fsr->history_index=0;
             fsr->safe_value=(float)raw;
-            ResetDetector(fsr);
+            resetFSR(fsr);
             fsr->initialized=1;
         }
         fsr->previous_time=stamp;
@@ -99,9 +100,9 @@ static void CaptureChannel(unsigned channel, FSR_Sample *sample)
         fsr->history_index=(fsr->history_index+1)%FSR_HISTORY_SAMPLES;
         if(!movement)fsr->safe_value=filtered;
         guarded=fsr->safe_value;
-        if(movement)ResetDetector(fsr);
+        if(movement)resetFSR(fsr);
         else {
-            if(fsr->have_peak && (uint32_t)(stamp-fsr->last_peak)>=15500U) ResetDetector(fsr);
+            if(fsr->have_peak && (uint32_t)(stamp-fsr->last_peak)>=15500U) resetFSR(fsr);
             if(fsr->window_count==FSR_PEAK_WINDOW_SAMPLES) {
                 memmove(fsr->window,fsr->window+1,(FSR_PEAK_WINDOW_SAMPLES-1U)*sizeof(float));
                 memmove(fsr->times,fsr->times+1,(FSR_PEAK_WINDOW_SAMPLES-1U)*sizeof(uint32_t));

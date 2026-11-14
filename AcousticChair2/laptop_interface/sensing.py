@@ -36,7 +36,7 @@ def draw_sensing(axes, record, full=False, stale=False):
         if peaks:
             p = np.asarray(peaks)
             axes[i].plot(p[:, 1], p[:, 2], "rx", label="Detected peak")
-        axes[i].set(title=f"FSR{i+1} / PA{i} | {fsr.FILTER_LABEL}", ylabel="ADC counts")
+        axes[i].set(title=f"FSR{i+1} / {fsr.CHANNEL_PINS[i]} | {fsr.FILTER_LABEL}", ylabel="ADC counts")
         if rows:
             axes[i].legend(loc="upper left", fontsize=8)
     events = [e for e in record.events if e[0] == epoch and e[1] >= lo]
@@ -125,18 +125,18 @@ class SensingPanel(QGroupBox):
 
     def reset(self):
         self.stop_recording()
-        self.record = fsr.Process(_NoWriter(), _NoWriter())
+        self.record = fsr.Recording(_NoWriter(), _NoWriter())
         self.last_received = None
         self.refresh_plots()
 
     def receive(self, row):
-        self.record.parsing(row)
+        self.record.ingest(row)
         self.last_received = time.monotonic()
         if self.recorder:
             self.recorder.append(row, self.record)
 
     def refresh_plots(self):
-        self.record.cal_respiration()
+        self.record.advance()
         if self.recorder:
             try:
                 self.recorder.advance(self.record)
@@ -181,7 +181,7 @@ class SensingPanel(QGroupBox):
             return
         recorder, self.recorder = self.recorder, None
         try:
-            self.record.cal_respiration()
+            self.record.advance()
             recorder.close(self.record)
             self.record_status.setText(f"Saved {recorder.count} FSR samples")
         except OSError as exc:

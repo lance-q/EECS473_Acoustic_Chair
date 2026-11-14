@@ -7,7 +7,8 @@ from PySide6.QtCore import QThread, Signal
 import serial
 from serial.tools import list_ports
 
-from .protocol import LineDecoder, parse_fsr
+from .protocol import parse_fsr
+from .serial_stream import SerialStreamDecoder
 
 
 def available_ports() -> list[tuple[str, str]]:
@@ -50,7 +51,7 @@ class SerialWorker(QThread):
         self.stopping.set()
 
     def run(self):
-        decoder = LineDecoder()
+        decoder = SerialStreamDecoder()
         try:
             with serial.serial_for_url(self.port, baudrate=self.baudrate,
                                        timeout=0.01, write_timeout=0.25) as device:
@@ -64,7 +65,11 @@ class SerialWorker(QThread):
                         payload = command_payload(commands)
                         if device.write(payload) != len(payload):
                             raise serial.SerialException("Incomplete command write")
-                    for line in decoder.feed(device.read(min(device.in_waiting or 1, 4096))):
+                    for kind, item in decoder.feed(device.read(min(device.in_waiting or 1, 4096))):
+                        if kind == "sensor":
+                            self.sensor.emit(item)
+                            continue
+                        line = item
                         if not line:
                             continue
                         fields = line.split(",")

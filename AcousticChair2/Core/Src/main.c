@@ -153,13 +153,17 @@ int main(void)
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  while (1) {
+  while (1)
+  {
+
+    /* -- Sample board code to toggle leds ---- */
+    // BSP_LED_Toggle(LED_GREEN);
     uint32_t now = HAL_GetTick();
 
-    // FSR: 20 Hz sampling
+    // FSR filtering and the laptop viewer both expect 120 Hz sampling.
     if ((int32_t)(now - next_sample_ms) >= 0)
     {
-        next_sample_ms += 50U;
+        ScheduleNextSample();
 
         FSR_CaptureAndSend(&huart2, sample_seq++);
 
@@ -174,10 +178,12 @@ int main(void)
         }
     }
 
-    // Run continuously, independent of FSR sampling
+    /* USER CODE END WHILE */
     LaptopSerial_Poll();
     Respiration_Poll();
+    /* USER CODE BEGIN 3 */
   }
+  /* USER CODE END 3 */
 }
 
 /**
