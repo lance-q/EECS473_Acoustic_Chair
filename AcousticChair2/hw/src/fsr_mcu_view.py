@@ -32,7 +32,7 @@ MIN_SAMPLE_INTERVAL_MS = 5
 MAX_SAMPLE_INTERVAL_MS = 12
 PLOT_REFRESH_S = 0.2
 FILTER_LABEL = "BW4 0.4 Hz"  # Display only; the MCU controls the filter.
-MATCH_WINDOW_S = 0.8  # Maximum peak-time separation between different sensors.
+MATCH_WINDOW_S = 1.2  # Maximum peak-time separation between different sensors.
 DETECTOR_LOOKAHEAD_S = 0.65  # MCU needs about 0.5 s to confirm a local maximum.
 FUSION_DELAY_S = MATCH_WINDOW_S + DETECTOR_LOOKAHEAD_S
 RATE_WINDOW_S = 30.0
@@ -95,8 +95,9 @@ class Fusion:
         result = []
         while self.pending and self.pending[0][0] <= now - FUSION_DELAY_S:
             first = self.pending.pop(0)
+            # Peak times originate as integer milliseconds; tolerate float rounding at the boundary.
             matches = [(abs(p[0] - first[0]), i) for i, p in enumerate(self.pending)
-                       if p[1] != first[1] and abs(p[0] - first[0]) <= MATCH_WINDOW_S]
+                       if p[1] != first[1] and abs(p[0] - first[0]) <= MATCH_WINDOW_S + 1e-9]
             second = self.pending.pop(min(matches)[1]) if matches else None
             # Keep the earliest peak as the common event time; no fabricated waveform.
             result.append((first[0], "1+2" if second else str(first[1]),
@@ -235,7 +236,8 @@ def desktop_path():
         return Path.home() / "Desktop"
 
 
-def draw(axes, record, full=False, stale=False):
+def draw_filtered_fusion(axes, record, full=False):
+    """Draw both MCU-filtered channels and their merged peak events."""
     epoch = record.epoch
     lo = 0 if full else max(0, record.now - LIVE_WINDOW_S)
     hi = max(1, record.now + 0.1)
@@ -246,37 +248,53 @@ def draw(axes, record, full=False, stale=False):
     for i in range(2):
         rows = record.samples[i][bisect_left(record.samples[i], (epoch, lo)):]
         peaks = record.peaks[i][bisect_left(record.peaks[i], (epoch, lo)):]
-        raw_ax, filtered_ax = axes[2 * i], axes[2 * i + 1]
+        filtered_ax = axes[i]
         if rows:
             a = np.asarray(rows)
-            raw_ax.plot(a[:, 1], a[:, 4], lw=.9, label="Raw ADC")
             filtered_ax.plot(a[:, 1], a[:, 2], lw=.9, label="Filtered ADC")
             moving = a[:, 3] == 1
             filtered_ax.plot(a[moving, 1], a[moving, 2], ".", color="orange", label="Movement")
         if peaks:
             p = np.asarray(peaks)
             filtered_ax.plot(p[:, 1], p[:, 2], "rx", label="Detected peak")
-        ticks = record.recent_ticks[i]
-        measured = ((len(ticks) - 1) * 1000 / (ticks[-1] - ticks[0])
-                    if len(ticks) > 1 and ticks[-1] > ticks[0] else None)
-        rate_text = f"{measured:.1f} Hz" if measured is not None and not stale else "-- Hz"
-        raw_ax.set(title=f"FSR{i+1} / {CHANNEL_PINS[i]} | Raw ADC | {rate_text}", ylabel="ADC counts")
         filtered_ax.set(title=f"FSR{i+1} / {CHANNEL_PINS[i]} | {FILTER_LABEL}", ylabel="ADC counts")
         if rows:
-            raw_ax.legend(loc="upper left", fontsize=8)
             filtered_ax.legend(loc="upper left", fontsize=8)
     events = record.events[bisect_left(record.events, (epoch, lo)):]
     xs, ys = [lo], [0]
     for _, t, source, _, _ in events:
         xs.extend([t, t, t + .05, t + .05])
         ys.extend([0, 1, 1, 0])
-        axes[4].annotate(source, (t, 1), fontsize=7, xytext=(0, 3), textcoords="offset points")
+        axes[2].annotate(source, (t, 1), fontsize=7, xytext=(0, 3), textcoords="offset points")
     xs.append(hi)
     ys.append(0)
-    axes[4].plot(xs, ys, color="tab:purple", lw=1)
-    axes[4].axvspan(max(lo, record.now - FUSION_DELAY_S), hi, color="gray", alpha=.15)
-    axes[4].set(ylim=(-.1, 1.4), yticks=[0, 1], ylabel="OR detection",
+    axes[2].plot(xs, ys, color="tab:purple", lw=1)
+    axes[2].axvspan(max(lo, record.now - FUSION_DELAY_S), hi, color="gray", alpha=.15)
+    axes[2].set(ylim=(-.1, 1.4), yticks=[0, 1], ylabel="OR detection",
                 title="Merged breaths: 1 / 2 / 1+2 | Gray: awaiting confirmation")
+
+
+def draw(axes, record, full=False, stale=False):
+    draw_filtered_fusion((axes[1], axes[3], axes[4]), record, full=full)
+    epoch = record.epoch
+    lo = 0 if full else max(0, record.now - LIVE_WINDOW_S)
+    hi = max(1, record.now + 0.1)
+    for ax in (axes[0], axes[2], axes[5]):
+        ax.clear()
+        ax.grid(alpha=.25)
+        ax.set_xlim(lo, hi)
+    for i in range(2):
+        rows = record.samples[i][bisect_left(record.samples[i], (epoch, lo)):]
+        raw_ax = axes[2 * i]
+        if rows:
+            a = np.asarray(rows)
+            raw_ax.plot(a[:, 1], a[:, 4], lw=.9, label="Raw ADC")
+            raw_ax.legend(loc="upper left", fontsize=8)
+        ticks = record.recent_ticks[i]
+        measured = ((len(ticks) - 1) * 1000 / (ticks[-1] - ticks[0])
+                    if len(ticks) > 1 and ticks[-1] > ticks[0] else None)
+        rate_text = f"{measured:.1f} Hz" if measured is not None and not stale else "-- Hz"
+        raw_ax.set(title=f"FSR{i+1} / {CHANNEL_PINS[i]} | Raw ADC | {rate_text}", ylabel="ADC counts")
     rates = record.rates[bisect_left(record.rates, (epoch, lo)):]
     periodic = record.periodic_rates[bisect_left(record.periodic_rates, (epoch, lo)):]
     value, source = "--", "waiting for 30 s"

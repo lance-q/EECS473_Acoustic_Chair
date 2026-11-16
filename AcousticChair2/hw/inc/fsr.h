@@ -12,6 +12,15 @@
 #define FSR_MOVEMENT_THRESHOLD 130.0f
 /* Minimum filtered peak rise on each side, in ADC counts. */
 #define FSR_MIN_LOCAL_HEIGHT 5.0f
+/* ADC hardware oversampling: each reading is the average of FSR_OVERSAMPLING
+ * conversions, which suppresses high-frequency switching noise from the
+ * transducer power stage. Allowed: 0 (off), 16, 64. The result stays on the
+ * 12-bit scale, so thresholds and filters are unchanged. 64 takes about
+ * 0.52 ms per channel; 256 would not fit in the 120 Hz period together with
+ * the blocking UART frame. */
+#ifndef FSR_OVERSAMPLING
+#define FSR_OVERSAMPLING 64U
+#endif
 /* Coefficients in fsr.c are fixed at 120 Hz sampling, 0.4 Hz cutoff, order 4. */
 void FSR_Init(ADC_HandleTypeDef *hadc);
 void FSR_CaptureAndSend(UART_HandleTypeDef *uart, uint32_t seq);

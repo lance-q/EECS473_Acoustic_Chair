@@ -13,8 +13,10 @@ class FsrCsvTests(unittest.TestCase):
             path = Path(folder) / "fsr.csv"
             recorder = FsrRecorder(path)
             record = SimpleNamespace(epoch=0, origin=1000, now=5.0, events=[], rates=[])
-            for ch, tick, raw in ((1, 6000, 1234), (2, 6001, 2345)):
-                recorder.append((ch, 100, tick, raw, 1, 0, 0, 0, 0, -1, 0, 0), record)
+            recorder.append((1, 100, 6000, 1234, 1, 1250500, 1200000,
+                             0, 1, -1, 5500, 1250000), record)
+            recorder.append((2, 100, 6001, 2345, 1, 2100500, 2100000,
+                             0, 0, -1, 0, 0), record)
             recorder.advance(record)
             self.assertEqual(recorder.count, 0)
             record.now = 7
@@ -27,6 +29,10 @@ class FsrCsvTests(unittest.TestCase):
             self.assertEqual([r["channel"] for r in rows], ["1", "2"])
             self.assertTrue(all(r["fused_pulse"] == "1" for r in rows))
             self.assertTrue(all(r["respiration_rate_per_min"] == "12" for r in rows))
+            self.assertEqual([r["filtered_adc"] for r in rows], ["1250.5", "2100.5"])
+            self.assertEqual((rows[0]["mcu_peak"], rows[0]["mcu_peak_t_ms"],
+                              rows[0]["mcu_peak_value"]), ("1", "5500", "1250.0"))
+            self.assertEqual((rows[1]["mcu_peak"], rows[1]["mcu_peak_t_ms"]), ("0", ""))
 
     def test_stop_preserves_unconfirmed_tail_and_invalid_adc(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -41,6 +47,8 @@ class FsrCsvTests(unittest.TestCase):
             self.assertEqual(row["fusion_confirmed"], "0")
             self.assertEqual(row["fused_pulse"], "")
             self.assertEqual(row["respiration_rate_per_min"], "")
+            self.assertEqual((row["filtered_adc"], row["movement"], row["mcu_peak"]),
+                             ("", "", ""))
 
 
 if __name__ == "__main__":

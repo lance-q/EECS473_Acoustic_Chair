@@ -39,6 +39,27 @@ static void resetFSR(FSR_State *fsr)
 void FSR_Init(ADC_HandleTypeDef *hadc)
 {
     adc=hadc;
+#if FSR_OVERSAMPLING == 16U || FSR_OVERSAMPLING == 64U
+    /* Re-apply the ADC configuration with oversampling enabled. Done here
+     * rather than in MX_ADC1_Init so CubeMX regeneration does not remove it.
+     * The ADC is disabled at this point (after calibration), as required. */
+    if(adc) {
+        adc->Init.OversamplingMode=ENABLE;
+#if FSR_OVERSAMPLING == 16U
+        adc->Init.Oversampling.Ratio=ADC_OVERSAMPLING_RATIO_16;
+        adc->Init.Oversampling.RightBitShift=ADC_RIGHTBITSHIFT_4;
+#else
+        adc->Init.Oversampling.Ratio=ADC_OVERSAMPLING_RATIO_64;
+        adc->Init.Oversampling.RightBitShift=ADC_RIGHTBITSHIFT_6;
+#endif
+        /* One software start runs the whole burst and returns the average. */
+        adc->Init.Oversampling.TriggeredMode=ADC_TRIGGEREDMODE_SINGLE_TRIGGER;
+        adc->Init.Oversampling.OversamplingStopReset=ADC_REGOVERSAMPLING_CONTINUED_MODE;
+        if(HAL_ADC_Init(adc)!=HAL_OK) adc->Init.OversamplingMode=DISABLE;
+    }
+#elif FSR_OVERSAMPLING != 0U
+#error "FSR_OVERSAMPLING must be 0, 16 or 64"
+#endif
     memset(sensors,0,sizeof(sensors));
     for(unsigned i=0;i<2;i++) resetFSR(&sensors[i]);
 }

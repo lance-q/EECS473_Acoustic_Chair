@@ -13,7 +13,7 @@ from .sensing import SensingPanel
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, frequency_min=20, frequency_max=250):
+    def __init__(self, frequency_min=20, frequency_max=250, *, all_fsr_plots=False):
         super().__init__()
         self.setWindowTitle("Acoustic Chair · Laptop Interface")
         self.resize(1100, 780)
@@ -104,7 +104,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(stop, 6, 3)
         self.pages.addTab(self.respiration, "Respiration loop")
         layout.addWidget(self.pages)
-        self.sensing = SensingPanel(self)
+        self.sensing = SensingPanel(self, all_plots=all_fsr_plots)
         layout.addWidget(self.sensing)
         self.refresh_ports()
         self.update_controls()

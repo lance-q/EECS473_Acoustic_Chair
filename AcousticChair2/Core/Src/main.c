@@ -167,10 +167,12 @@ int main(void)
 
         FSR_CaptureAndSend(&huart2, sample_seq++);
 
-        // Skip missed sampling periods
+        // A slightly late sample is taken as soon as possible, so no
+        // sampling slot is lost. Resynchronize only when a whole period
+        // has been missed.
         now = HAL_GetTick();
 
-        if ((int32_t)(now - next_sample_ms) >= 0)
+        if ((int32_t)(now - next_sample_ms) >= (int32_t)(1000U / FSR_SAMPLE_RATE_HZ))
         {
             next_sample_ms = now;
             sample_phase = 0;

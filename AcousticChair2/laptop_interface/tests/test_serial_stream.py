@@ -8,11 +8,14 @@ from hw.src.fsr_mcu_view import FRAME_MAGIC, FRAME_STRUCT
 from laptop_interface.serial_stream import SerialStreamDecoder
 
 
-def frame(sequence, tick=1234):
+def frame(sequence, tick=1234, flags1=5, flags2=3, peak_tick1=None,
+          peak_tick2=0, peak_value1=121000, peak_value2=0):
+    if peak_tick1 is None:
+        peak_tick1 = tick - 500
     packet = FRAME_STRUCT.pack(
         FRAME_MAGIC, 1, sequence,
-        tick, 2650, 5, 123456, 123000, -1, tick - 500, 121000,
-        tick + 1, 2048, 3, 98765, 98000, 12000, 0, 0,
+        tick, 2650, flags1, 123456, 123000, -1, peak_tick1, peak_value1,
+        tick + 1, 2048, flags2, 98765, 98000, 12000, peak_tick2, peak_value2,
         0,
     )
     return packet[:-2] + struct.pack("<H", binascii.crc_hqx(packet[:-2], 0xffff))

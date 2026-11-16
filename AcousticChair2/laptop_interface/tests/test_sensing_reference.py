@@ -1,4 +1,4 @@
-"""Run without Qt/hardware: python -m unittest laptop_interface.tests.test_sensing_reference."""
+"""Check that the desktop FSR display matches the standalone viewer."""
 import unittest
 
 import matplotlib
@@ -30,30 +30,32 @@ class SensingReferenceTests(unittest.TestCase):
                 parse_fsr(line)
 
     def test_original_process_pairs_peaks_and_counts_rate(self):
-        record = fsr.Process(Writer(), Writer())
-        for seq in range(850):
+        record = fsr.Recording(Writer(), Writer())
+        for seq in range(5161):
             for ch in (1, 2):
-                tick = seq * 50 + ch - 1
-                peak = int(seq >= 100 and seq % 100 == (10 if ch == 1 else 14))
-                record.parsing((ch, seq, tick, 2000, 1, 2000000, 2000000,
-                                0, peak, -1, max(0, tick - 500), 2000000))
-            record.cal_respiration()
+                tick = seq * 1000 // 120 + ch - 1
+                first_peak = 660 if ch == 1 else 684
+                peak = int(seq >= first_peak and (seq - first_peak) % 600 == 0)
+                record.ingest((ch, seq, tick, 2000, 1, 2000000, 2000000,
+                               0, peak, -1, max(0, tick - 500), 2000000))
+            record.advance()
         self.assertTrue(record.events)
         self.assertTrue(all(e[2] == "1+2" for e in record.events))
         self.assertAlmostEqual(record.rates[-1][2], 12.0)
 
     def test_embedded_plots_match_standalone(self):
-        record = fsr.Process(Writer(), Writer())
+        record = fsr.Recording(Writer(), Writer())
         record.epoch, record.now = 0, 40
         record.events = [(0, 20, "1+2", 20, 20.2), (0, 25, "1", 25, None)]
-        record.samples = [[(0, 20, 2000, 0), (0, 21, 2010, 1)], [(0, 20, 1900, 0)]]
+        record.samples = [[(0, 20, 2000, 0, 2100), (0, 21, 2010, 1, 2110)],
+                          [(0, 20, 1900, 0, 1950)]]
         record.peaks = [[(0, 20, 2000)], []]
         record.rates = [(0, 20, np.nan), (0, 30, 12), (0, 38, 13)]
-        standalone = Figure().subplots(4, 1)
+        standalone = Figure().subplots(6, 1)
         embedded = Figure().subplots(3, 1)
         fsr.draw(standalone, record)
         draw_sensing(embedded, record)
-        for actual, expected in zip(embedded, standalone[:3]):
+        for actual, expected in zip(embedded, (standalone[1], standalone[3], standalone[4])):
             self.assertEqual(actual.get_title(), expected.get_title())
             self.assertEqual(actual.get_xlim(), expected.get_xlim())
             for a, b in zip(actual.lines, expected.lines):

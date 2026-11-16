@@ -1,7 +1,8 @@
 # Control the transducers from the laptop
 
-The desktop interface and firmware now share a 115200-baud, 8N1, newline-delimited
-ASCII protocol. Each GUI panel controls one independently driven DAC output:
+The desktop interface and firmware use a 115200-baud, 8N1 serial connection.
+Control commands and replies are newline-delimited ASCII; FSR samples are binary
+frames on the same connection. Each GUI panel controls one independently driven DAC output:
 transducer 1 is firmware channel 0 / MCP4728 A, transducer 2 is B, and so on.
 The old “3 transducers per zone” label has been removed; electrical grouping
 depends on the actual amplifier wiring.
@@ -58,9 +59,55 @@ in [the array notes](../hw/README.md). The GUI clamps its controls to the device
 limit and the optional `--frequency-min` / `--frequency-max` command-line bounds.
 
 The UART pins configured in this project are **PA2 TX** and **PA15 RX**. The DAC
-uses **PB6 SCL**, **PB7 SDA**, and **PA1 LDAC**. All modules need common ground.
+uses **PA7 SCL**, **PB4 SDA**, and **PA1 LDAC**. All modules need common ground.
 If the port opens but no `INFO` reply arrives, confirm the linked firmware was
 flashed and that the selected serial connection reaches USART2.
+
+## FSR sensing
+
+The sensing panel displays the MCU-filtered FSR1/PA0 and FSR2/PA4 waveforms and
+the timestamp-based merged breath events. It uses the same frame decoder,
+recording processor, peak fusion, and plots as `hw/src/fsr_mcu_view.py`. A
+`1+2` event matches peaks from the two sensors within the current
+`MATCH_WINDOW_S`; `1` and `2` identify single-channel events. The gray region
+is still awaiting confirmation. Filtering and per-channel peak detection run on
+the MCU.
+
+`FSR_MIN_LOCAL_HEIGHT` in `hw/inc/fsr.h` is **6.5 ADC counts**. A candidate
+peak must exceed the minimum on each side within the 0.5-second detection
+window by at least this amount. Raising it rejects smaller local ripples but may
+also miss weak breaths. Changes require rebuilding and flashing the MCU.
+
+Select the board's COM port and click **Connect** to view live samples. Close
+the standalone viewer first: only one program can own the serial port. The
+firmware currently initializes the MCP4728 DAC before it starts FSR sampling;
+if that initialization fails, the COM port can appear while no samples arrive.
+Simulation mode previews controls and does not generate FSR data.
+
+For a respiration-loop experiment with all six plots from the standalone FSR
+viewer, run the following from the `AcousticChair2` directory:
+
+```sh
+python -m laptop_interface.respiration_test
+```
+
+The respiration loop page opens with A, B, and C each set to **50 Hz**, **20%**
+amplitude, and **2000 ms**. Connect the board and click **Start / Apply parameters**
+to start; it does not start automatically. **Stop loop** stops the transducers.
+Scroll down for both raw waveforms, both filtered waveforms, merged events, and
+the periodic breathing estimate. The same serial connection handles control and
+sensing; close other serial viewers before connecting.
+
+**Start recording** opens a CSV for the filtered ADC values, movement and MCU
+peak flags, raw ADC, and confirmed fused pulses. **End recording** saves and
+closes that file while live sensing and the plots continue. The trailing samples
+that have not passed the fusion delay are marked unconfirmed. The file path is
+shown in the sensing status area.
+
+**Clear data** resets the displayed history and peak fusion while leaving the
+serial connection active. If recording is active, it first saves and ends the
+current CSV; previously saved files are not deleted. If saving fails, the current
+history is retained and the error is shown in the sensing status area.
 
 ## Wire commands
 
@@ -82,20 +129,13 @@ length is 127 bytes excluding the terminator; the entire 32-output `START_ALL`
 list fits. Disconnect/close sends a best-effort `STOP_ALL`; unplugging the cable
 cannot guarantee delivery of that command.
 
-The GUI still accepts the existing `SENSOR,...` telemetry format, but this
-transducer firmware does not generate sensor readings. Real sensor plots remain
-empty until sensor acquisition/telemetry is integrated. Simulation mode continues
-to generate synthetic readings without sending hardware commands.
-
 ## Verification
 
 ```sh
-sh tests/run.sh
-QT_QPA_PLATFORM=offscreen python -m unittest discover -s laptop_interface/tests -v
+python -m unittest discover -s hw/tests -p 'test_fsr*.py'
+QT_QPA_PLATFORM=offscreen python -m unittest laptop_interface.tests.test_sensing_reference laptop_interface.tests.test_fsr_recording_csv laptop_interface.tests.test_serial_stream laptop_interface.tests.test_gui_fsr_integration laptop_interface.tests.test_sensing_controls laptop_interface.tests.test_respiration_test
 ```
 
-The GUI tests include a pseudo-terminal connection from the actual desktop worker
-to the real C command handler and waveform/DAC modules with a simulated HAL.
-They verify device discovery with five outputs, individual start, selected group
-start, rejected commands, stop, and disconnect. They do not replace testing on
-the STM32 board.
+The FSR integration test feeds mixed binary frames and control replies through a
+simulated serial device into the desktop window. It checks both filtered channels
+and their merged event; physical sensor signals still require testing on the board.
