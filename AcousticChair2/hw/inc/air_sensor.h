@@ -14,9 +14,9 @@
 #define PRESSURE_STABLE_RANGE_KPA 0.05f
 #define SENSOR_TIMEOUT_MS 1000U
 /* Set each offset using its own sensor at atmospheric pressure. */
-#define HX710_ATM_RAW_1 1978776L
+#define HX710_ATM_RAW_1 1089642L
 #define HX710_ATM_RAW_2 1845000L
-#define HX710_ATM_RAW_3 1089642L
+#define HX710_ATM_RAW_3 1978776L
 #define HX710_COUNTS_PER_PA_1 710.0f
 #define HX710_COUNTS_PER_PA_2 710.0f
 #define HX710_COUNTS_PER_PA_3 710.0f
@@ -31,5 +31,6 @@ typedef struct {
 void AirSensor_Init(void);
 void AirControl_Init(void);
 void AirControl_Update(void);
+void AirControl_TriggerChannel(uint32_t channel);
 const AirStatus *AirControl_Status(uint32_t channel);
 #endif

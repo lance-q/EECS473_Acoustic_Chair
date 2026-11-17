@@ -49,6 +49,7 @@ target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     hw/src/air_sensor.c
+    hw/src/microphone.c
 )
 
 # Add include paths
@@ -71,3 +72,11 @@ target_link_libraries(${CMAKE_PROJECT_NAME}
 
     # Add user defined libraries
 )
+
+# ==========================================
+# Edge Impulse Snoring Detection
+# (adds hw/src/snore_detector.cpp and the SDK)
+# ==========================================
+include(cmake/edge_impulse_stm32.cmake)
+
+edge_impulse_stm32_attach(${CMAKE_PROJECT_NAME})

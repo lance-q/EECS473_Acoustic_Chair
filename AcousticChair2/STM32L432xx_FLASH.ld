@@ -238,6 +238,16 @@ SECTIONS
     . = ALIGN(8);
   } >RAM
 
+  /* SRAM2 (16 KB): large buffers marked __attribute__((section(".ram2"))).
+     NOLOAD: not zeroed at startup, the owner must initialize it. */
+  .ram2 (NOLOAD) :
+  {
+    . = ALIGN(16);
+    *(.ram2)
+    *(.ram2*)
+    . = ALIGN(4);
+  } >RAM2
+
 
 
   /* Remove information from the standard libraries */
