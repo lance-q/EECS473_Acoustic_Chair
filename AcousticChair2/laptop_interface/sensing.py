@@ -14,14 +14,11 @@ from matplotlib.figure import Figure
 
 from hw.src import fsr_mcu_view as fsr
 
+from .live_plot import LivePlot, draw_sensing  # noqa: F401  (draw_sensing is re-exported)
 
-def draw_sensing(axes, record, full=False, stale=False):
-    """Reuse either the standalone viewer's complete or compact plots."""
-    if len(axes) == 6:
-        fsr.draw(axes, record, full=full, stale=stale)
-    else:
-        fsr.draw_filtered_fusion(axes, record, full=full)
-        axes[2].set_xlabel("Board time in current epoch (s)")
+# Target time between plot frames. The timer backs off automatically on a slow
+# computer, but never below the previous refresh rate.
+FRAME_INTERVAL_MS = 40
 
 class FsrRecorder:
     def __init__(self, path):
@@ -123,9 +120,14 @@ class SensingPanel(QGroupBox):
         plot_layout.addWidget(self.canvas, 8)
         plot_layout.addStretch(1)
         layout.addLayout(plot_layout)
+        self.live_plot = LivePlot(self.figure, self.axes)
+        # Rates, merged breaths and recording advance at the original cadence;
+        # only the drawing runs faster.
+        self.process_interval_s = .3 if all_plots else .15
+        self.last_process = 0.0
         self.timer = QTimer(self)
-        self.timer.setInterval(300 if all_plots else 150)
-        self.timer.timeout.connect(self.refresh_plots)
+        self.timer.setInterval(FRAME_INTERVAL_MS)
+        self.timer.timeout.connect(self.tick)
         self.reset()
         self.timer.start()
 
@@ -151,18 +153,32 @@ class SensingPanel(QGroupBox):
         if self.recorder:
             self.recorder.append(row, self.record)
 
-    def refresh_plots(self):
-        self.record.advance()
-        if self.recorder:
-            try:
-                self.recorder.advance(self.record)
-            except OSError as exc:
-                self.stop_recording()
-                self.record_status.setText(f"Recording failed: {exc}")
+    def tick(self):
+        """Timer callback: draw every frame, process at the original cadence."""
+        started = time.monotonic()
+        self.refresh_plots(process=started - self.last_process >= self.process_interval_s)
+        # Leave the event loop time for serial data and input on slow computers.
+        frame_ms = (time.monotonic() - started) * 1000
+        slowest = int(self.process_interval_s * 1000)
+        interval = min(slowest, max(FRAME_INTERVAL_MS, int(frame_ms * 1.5)))
+        if abs(interval - self.timer.interval()) >= 10:
+            self.timer.setInterval(interval)
+
+    def refresh_plots(self, process=True):
+        if process:
+            self.last_process = time.monotonic()
+            self.record.advance()
+            if self.recorder:
+                try:
+                    self.recorder.advance(self.record)
+                except OSError as exc:
+                    self.stop_recording()
+                    self.record_status.setText(f"Recording failed: {exc}")
         stale = self.last_received is None or time.monotonic() - self.last_received > 1
-        draw_sensing(self.axes, self.record, stale=stale)
-        self.figure.suptitle("NO SENSOR DATA" if stale else "Dual FSR: timestamp-based OR fusion")
-        self.canvas.draw_idle()
+        self.live_plot.draw(self.record, stale=stale,
+                            suptitle="NO SENSOR DATA" if stale else "Dual FSR: timestamp-based OR fusion")
+        if not process:
+            return
         # Only a live window is needed here; leave algorithm state untouched.
         lo = self.record.now - fsr.LIVE_WINDOW_S
         epoch = self.record.epoch
