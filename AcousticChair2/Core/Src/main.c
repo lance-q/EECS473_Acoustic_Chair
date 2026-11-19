@@ -72,6 +72,12 @@ static int16_t pcm_block[AUDIO_CHUNK_SAMPLES];
 // Snore score (0..1) at or above this is reported as SNORING.
 #define SNORE_THRESHOLD 0.80f
 
+// Snores come once per breath, so keep the bladder at the snore pressure
+// until no snore has been heard for this long.
+#define SNORE_RELEASE_MS 5000U
+static uint32_t last_snore_ms = 0;
+static bool snore_heard = false;
+
 // Per-second statistics, printed and cleared once per second.
 static int32_t peak_1s = 0;
 static uint32_t samples_1s = 0;
@@ -197,14 +203,10 @@ int main(void)
   while (1)
   {
 
-    if (is_left_snoring) {
-        AirControl_TriggerChannel(0); 
-    }
-    
-    if (is_right_snoring) {
-        AirControl_TriggerChannel(1); 
-    }
-    
+    // Snoring holds the bladder at 1.0 kPa; otherwise it returns to 0.9 kPa.
+    AirControl_SetSnoring(0, is_left_snoring);
+    AirControl_SetSnoring(1, is_right_snoring);
+
     AirControl_Update();
     
     /* USER CODE END WHILE */
@@ -270,9 +272,16 @@ int main(void)
 
         bool snoring = (predictions_1s > 0U && max_score_1s >= SNORE_THRESHOLD);
 
+        if (snoring) {
+            last_snore_ms = last_print;
+            snore_heard = true;
+        }
+        bool snore_active = snore_heard &&
+                            (last_print - last_snore_ms) < SNORE_RELEASE_MS;
+
         // TODO: replace with left/right localization (louder side only).
-        is_left_snoring = snoring;
-        is_right_snoring = snoring;
+        is_left_snoring = snore_active;
+        is_right_snoring = snore_active;
 
         char msg[200];
 

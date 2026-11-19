@@ -21,7 +21,7 @@ static const Pins pins[AIR_CHANNELS] = {
 typedef struct {
     AirStatus status;
     uint32_t since, last_read, hold_since;
-    bool want_inflate, holding, discard;
+    bool snoring, holding, discard;
     uint32_t count;
     float sum, low, high;
 } Channel;
@@ -45,11 +45,16 @@ static void settle(uint32_t i, uint32_t now)
     s->holding=false; s->count=0; s->sum=0;
     s->discard=true;
 }
-static void inflate(uint32_t i)
+/* Pressure this channel should hold right now. */
+static float target_kpa(const Channel *s)
+{
+    return s->snoring ? SNORE_PRESSURE_KPA : REST_PRESSURE_KPA;
+}
+static void inflate(uint32_t i,uint32_t now)
 {
     close_both(i);
     channels[i].status.state=AIR_INFLATE;
-    channels[i].want_inflate=true;
+    channels[i].since=now;
     channels[i].holding=false;
     HAL_GPIO_WritePin(pins[i].ip,pins[i].in,GPIO_PIN_SET);
 }
@@ -58,7 +63,6 @@ static void deflate(uint32_t i,uint32_t now)
     close_both(i);
     channels[i].status.state=AIR_DEFLATE;
     channels[i].since=now;
-    channels[i].want_inflate=false;
     HAL_GPIO_WritePin(pins[i].ep,pins[i].ex,GPIO_PIN_SET);
 }
 /* Only shift a ready converter; never wait for another channel's sensor. */
@@ -95,19 +99,16 @@ void AirControl_Init(void)
     memset(channels,0,sizeof(channels));
     uint32_t now=HAL_GetTick();
     for(uint32_t i=0;i<AIR_CHANNELS;i++) {
-        channels[i].want_inflate=false; //dont auto inflate on boot
+        channels[i].snoring=false; //boot fills to the rest (pillow) pressure
         channels[i].last_read=now;
         settle(i,now);
     }
 }
-//trigger to start inflate then deflate cycle
-void AirControl_TriggerChannel(uint32_t channel)
+//snoring holds the channel at SNORE_PRESSURE_KPA; otherwise REST_PRESSURE_KPA
+void AirControl_SetSnoring(uint32_t channel, bool snoring)
 {
     if(channel < AIR_CHANNELS) {
-        Channel *s = &channels[channel];
-        if(!s->want_inflate) {
-            s->want_inflate = true;
-        }
+        channels[channel].snoring = snoring;
     }
 }
 const AirStatus *AirControl_Status(uint32_t i)
@@ -118,18 +119,15 @@ static void consume(uint32_t i,float p,uint32_t now)
 {
     Channel *s=&channels[i];
     if(s->status.state==AIR_INFLATE) {
-        if(p<TARGET_PRESSURE_KPA) {
+        if(p<target_kpa(s)) {
             s->holding=false;
             HAL_GPIO_WritePin(pins[i].ip,pins[i].in,GPIO_PIN_SET);
             return;
         }
         if(!s->holding) {s->holding=true;s->hold_since=now;}
         if((uint32_t)(now-s->hold_since)>=HIGH_PRESSURE_HOLD_MS) {
-            deflate(i,now); // target reached and held, immediately trigger standard deflation
+            settle(i,now); // target reached and held: close, let it settle, re-measure
         }
-    } else if(s->status.state==AIR_LOW_CONFIRM) {
-        if(p>REINFLATE_PRESSURE_KPA) {settle(i,now);return;}
-        if((uint32_t)(now-s->hold_since)>=LOW_PRESSURE_HOLD_MS) inflate(i);
     } else if(s->status.state==AIR_MEASURE) {
         if(s->discard) {s->discard=false;return;}
         if(s->count==0) {s->low=p;s->high=p;s->sum=0;}
@@ -141,17 +139,20 @@ static void consume(uint32_t i,float p,uint32_t now)
         s->count=0;
         if(s->high-s->low>PRESSURE_STABLE_RANGE_KPA)return;
 
-        if(s->want_inflate){
-            if(average>=TARGET_PRESSURE_KPA){
-                s->status.state=AIR_INFLATE; s->holding=false;
-                consume(i,p,now);
-            } else {
-                inflate(i);
-            }
+        /* Below target: inflate up to it. Above target: one exhaust pulse,
+           then settle and re-measure. Inside the deadband: hold.
+           While snoring, overshoot above 1.0 is kept (no deflate) so the
+           bladder only deflates once snoring stops, unless it is unsafe. */
+        float target=target_kpa(s);
+        float deflate_above=s->snoring ? MAX_PRESSURE_KPA
+                                       : target+PRESSURE_DEADBAND_KPA;
+        if(average<target-PRESSURE_DEADBAND_KPA) {
+            inflate(i,now);
+        } else if(average>deflate_above) {
+            deflate(i,now);
         } else {
             close_both(i);
         }
-
     }
 }
 void AirControl_Update(void)
@@ -161,6 +162,7 @@ void AirControl_Update(void)
     for(uint32_t i=0;i<AIR_CHANNELS;i++) {
         Channel *s=&channels[i];
         if(s->status.state==AIR_DEFLATE && (uint32_t)(now-s->since)>=DEFLATE_PULSE_MS) settle(i,now);
+        if(s->status.state==AIR_INFLATE && (uint32_t)(now-s->since)>=INFLATE_TIMEOUT_MS) settle(i,now);
         if(s->status.state==AIR_SETTLE && (uint32_t)(now-s->since)>=PRESSURE_SETTLE_MS) s->status.state=AIR_MEASURE;
         if(!s->status.fault && (uint32_t)(now-s->last_read)>=SENSOR_TIMEOUT_MS) {
             settle(i,now);s->status.fault=1;
@@ -195,9 +197,10 @@ void AirControl_Update(void)
             const char *state=p->fault ? "FAULT" :
                 (in ? "INFLATE" : (ex ? "DEFLATE" : "CLOSED"));
             int n=snprintf(msg+used,sizeof(msg)-used,
-                "%sSensor%lu: %s%lu.%03lu kPa %s",
+                "%sSensor%lu: %s%lu.%03lu kPa %s%s",
                 i ? " | " : "",(unsigned long)(i+1),milli<0 ? "-" : "",
-                (unsigned long)(mag/1000U),(unsigned long)(mag%1000U),state);
+                (unsigned long)(mag/1000U),(unsigned long)(mag%1000U),state,
+                channels[i].snoring ? " [1.0]" : " [0.9]");
             if(n<0 || (unsigned)n>=sizeof(msg)-used)return;
             used+=(unsigned)n;
         }
