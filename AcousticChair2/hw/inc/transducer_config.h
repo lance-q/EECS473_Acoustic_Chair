@@ -7,7 +7,7 @@
  * 0x61, 0x62, ... 0x67.
  * All chips share the LDAC signal. The first chip remains at 0x60. */
 #ifndef TRANSDUCER_COUNT
-#define TRANSDUCER_COUNT 3U
+#define TRANSDUCER_COUNT 4U
 #endif
 
 #if (TRANSDUCER_COUNT < 1U) || (TRANSDUCER_COUNT > 32U)

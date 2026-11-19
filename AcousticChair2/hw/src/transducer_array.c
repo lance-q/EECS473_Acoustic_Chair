@@ -473,21 +473,23 @@ bool TransducerArray_IsPlaying(TransducerChannel channel)
 }
 
 /**
- * @brief Run repeating A-B-C-B playback (returning to A) using the existing soft gain envelope.
- * @note Validate all three settings before changing outputs. Playback duration
+ * @brief Run repeating A-B-C-D-C-B playback (returning to A) using the existing soft gain envelope.
+ * @note Validate all four settings before changing outputs. Playback duration
  *   includes attack in the driver; reserve the release time from each total.
  */
-static TransducerPlayConfig respiration_configs[3];
+static TransducerPlayConfig respiration_configs[RESPIRATION_ZONE_COUNT];
 static bool respiration_active;
 static uint32_t respiration_cycles, respiration_completed, respiration_zone, respiration_deadline;
-HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[3], uint32_t cycles)
+HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[RESPIRATION_ZONE_COUNT],
+                                   uint32_t cycles)
 {
-  if (!initialized || configs == NULL || TRANSDUCER_CHANNEL_COUNT < 3U) return HAL_ERROR;
-  for (uint32_t i = 0; i < 3; i++)
+  if (!initialized || configs == NULL ||
+      TRANSDUCER_CHANNEL_COUNT < RESPIRATION_ZONE_COUNT) return HAL_ERROR;
+  for (uint32_t i = 0; i < RESPIRATION_ZONE_COUNT; i++)
     if (!TransducerArray_ConfigIsValid(&configs[i]) ||
         configs[i].duration_ms <= TRANSDUCER_SOFT_START_MS + TRANSDUCER_SOFT_STOP_MS ||
         configs[i].duration_ms > 600000U) return HAL_ERROR;
-  for (uint32_t i = 0; i < 3; i++) respiration_configs[i] = configs[i];
+  for (uint32_t i = 0; i < RESPIRATION_ZONE_COUNT; i++) respiration_configs[i] = configs[i];
   if (respiration_active) return HAL_OK;
   TransducerArray_StopAll();
   respiration_cycles = cycles;
@@ -503,10 +505,11 @@ void Respiration_Stop(void)
 }
 void Respiration_Poll(void)
 {
-  /* A is shared between successive round trips: A-B-C-B-A-B-C-B-A. */
-  static const uint32_t sequence[] = {0U, 1U, 2U, 1U, 0U};
+  /* A is shared between successive round trips: A-B-C-D-C-B-A-B-C-D-C-B-A. */
+  static const uint32_t sequence[] = {0U, 1U, 2U, 3U, 2U, 1U, 0U};
+  static const uint32_t sequence_length = sizeof(sequence) / sizeof(sequence[0]);
   if (!respiration_active || (int32_t)(HAL_GetTick() - respiration_deadline) < 0) return;
-  if (respiration_zone == 5U) {
+  if (respiration_zone == sequence_length) {
     /* The final A has finished. Share it with the next round trip. */
     respiration_zone = 1;
     if (respiration_cycles && ++respiration_completed >= respiration_cycles) {

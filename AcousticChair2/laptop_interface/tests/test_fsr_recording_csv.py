@@ -4,6 +4,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+from hw.src import fsr_mcu_view as fsr
 from laptop_interface.sensing import FsrRecorder
 
 
@@ -19,7 +20,7 @@ class FsrCsvTests(unittest.TestCase):
                              0, 0, -1, 0, 0), record)
             recorder.advance(record)
             self.assertEqual(recorder.count, 0)
-            record.now = 7
+            record.now = 5.0 + fsr.FUSION_DELAY_S + .1
             record.events = [(0, 5.0, "1+2", 5.0, 5.01)]
             record.rates = [(0, 4.9, 12), (0, 5.5, 14)]
             recorder.close(record)

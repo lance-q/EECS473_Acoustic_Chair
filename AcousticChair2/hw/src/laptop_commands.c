@@ -141,10 +141,11 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
   for (size_t i = 1U; i < count; i++)
     if (!ParseUnsigned(fields[i], &values[i - 1U])) return;
 
-  if ((count == 10U) && (strcmp(fields[0], "RESP_START") == 0))
+  /* RESP_START,<freq,amp%,ms> x RESPIRATION_ZONE_COUNT, ordered A-D. */
+  if ((count == 1U + 3U * RESPIRATION_ZONE_COUNT) && (strcmp(fields[0], "RESP_START") == 0))
   {
-    TransducerPlayConfig configs[3];
-    for (uint32_t i = 0; i < 3; i++) {
+    TransducerPlayConfig configs[RESPIRATION_ZONE_COUNT];
+    for (uint32_t i = 0; i < RESPIRATION_ZONE_COUNT; i++) {
       if (values[i * 3 + 1] > 100U) return;
       configs[i].frequency_hz = values[i * 3];
       configs[i].amplitude = (uint16_t)((values[i * 3 + 1] * TRANSDUCER_DEFAULT_AMPLITUDE + 50U) / 100U);

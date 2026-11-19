@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from fsr_mcu_view import Fusion
+from fsr_mcu_view import FUSION_DELAY_S, Fusion
 
 
 class FusionTests(unittest.TestCase):
@@ -13,14 +13,15 @@ class FusionTests(unittest.TestCase):
         fusion = Fusion()
         fusion.add(1, 74.400)
         fusion.add(2, 75.325)
-        self.assertEqual(fusion.advance(76.24), [])
-        self.assertEqual(fusion.advance(76.26), [(74.4, "1+2", 74.4, 75.325)])
+        self.assertEqual(fusion.advance(74.4 + FUSION_DELAY_S - .01), [])
+        self.assertEqual(fusion.advance(74.4 + FUSION_DELAY_S + .01),
+                         [(74.4, "1+2", 74.4, 75.325)])
 
     def test_exact_1_2_second_boundary_is_inclusive(self):
         fusion = Fusion()
         fusion.add(1, 74.6)
         fusion.add(2, 75.8)
-        self.assertEqual(fusion.advance(78), [(74.6, "1+2", 74.6, 75.8)])
+        self.assertEqual(fusion.advance(74.6 + FUSION_DELAY_S + .01), [(74.6, "1+2", 74.6, 75.8)])
 
     def test_peaks_outside_the_window_remain_separate(self):
         fusion = Fusion()

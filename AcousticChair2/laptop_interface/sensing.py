@@ -7,14 +7,19 @@ from collections import deque
 
 from datetime import datetime
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QGroupBox, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 
 from hw.src import fsr_mcu_view as fsr
 
-from .live_plot import LivePlot, draw_sensing  # noqa: F401  (draw_sensing is re-exported)
+from .live_plot import COMBINED_TITLE, LivePlot
+from .breath_rate import (COUNT_MIN_OBSERVATION_S, COUNT_WINDOW_S, HOLD_S as RATE_HOLD_S,
+                          WINDOW_S as RATE_WINDOW_S, LiveRate, latest_count_rate)
+
+RATE_STYLE = "font-size: 22pt; font-weight: bold;"
+RATE_HELD_STYLE = RATE_STYLE + " color: gray;"
 
 # Target time between plot frames. The timer backs off automatically on a slow
 # computer, but never below the previous refresh rate.
@@ -75,13 +80,15 @@ class _NoWriter:
 
 
 class SensingPanel(QGroupBox):
-    def __init__(self, parent=None, *, all_plots=False):
-        super().__init__("Sensing · dual FSR waveforms and merged breaths", parent)
+    """FSR panel: recording buttons on the left; the live breathing rates (FFT of the
+    last 20 s, and counting merged breaths over 30 s) at the top right; a plot of both
+    filtered signals with the MCU's peaks and, with show_raw, each raw signal below."""
+
+    def __init__(self, parent=None, show_raw=False):
+        super().__init__("Sensing · dual FSR waveforms and breathing rate", parent)
         layout = QVBoxLayout(self)
         self.recorder = None
-        # The all-plots view (respiration test) stacks these buttons to the left
-        # of the plots; the compact view keeps them in a row above the plots.
-        controls = QVBoxLayout() if all_plots else QHBoxLayout()
+        controls = QVBoxLayout()
         self.clear_button = QPushButton("Clear data")
         self.clear_button.clicked.connect(self.clear_data)
         controls.addWidget(self.clear_button)
@@ -92,38 +99,57 @@ class SensingPanel(QGroupBox):
         self.end_record_button.setEnabled(False)
         self.end_record_button.clicked.connect(self.stop_recording)
         controls.addWidget(self.end_record_button)
-        if all_plots:
-            controls.addStretch(1)
-        else:
-            layout.addLayout(controls)
+        controls.addStretch(1)
         self.record_status = QLabel("Not recording")
         self.record_status.setWordWrap(True)
-        layout.addWidget(self.record_status)
-        self.figure = Figure(figsize=(10, 10 if all_plots else 5),
-                             layout=None if all_plots else "constrained")
-        self.canvas = FigureCanvasQTAgg(self.figure)
-        self.canvas.setMinimumHeight(1050 if all_plots else 540)
-        ratios = [2, 2, 2, 2, 1, 1] if all_plots else [2, 2, 1]
-        self.axes = self.figure.subplots(len(ratios), 1, sharex=True,
-                                        gridspec_kw={"height_ratios": ratios})
-        if all_plots:
-            # Avoid recomputing six-axis constrained layout on every live redraw.
-            self.figure.subplots_adjust(left=.09, right=.985, top=.92, bottom=.05, hspace=.65)
+        self.live_rate = LiveRate()
+        status_row = QHBoxLayout()
+        status_row.addWidget(self.record_status, 1)
+        rates = QVBoxLayout()
+        rates.setSpacing(0)
+        self.rate_label = QLabel()
+        self.rate_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.rate_label.setToolTip(f"FFT of the last {RATE_WINDOW_S:.0f} s of both sensors, "
+                                   "updated every second. Gray: no clear rhythm right now, "
+                                   f"last value kept for up to {RATE_HOLD_S:.0f} s; then --")
+        self.count_label = QLabel()
+        self.count_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.count_label.setStyleSheet(RATE_STYLE)
+        self.count_label.setToolTip(
+            f"Merged breaths (either sensor) counted over the last {COUNT_WINDOW_S:.0f} s, "
+            f"confirmed {fsr.FUSION_DELAY_S:.1f} s late; -- until "
+            f"{COUNT_MIN_OBSERVATION_S:.0f} s of usable data")
+        rates.addWidget(self.rate_label)
+        rates.addWidget(self.count_label)
+        status_row.addLayout(rates)
+        layout.addLayout(status_row)
+        # Fixed layout: avoid recomputing constrained layout on every live redraw.
+        if show_raw:
+            self.figure = Figure(figsize=(10, 8))
+            self.canvas = FigureCanvasQTAgg(self.figure)
+            self.canvas.setMinimumHeight(820)
+            self.axes = list(self.figure.subplots(3, 1, sharex=True,
+                                                  gridspec_kw={"height_ratios": [2, 1.3, 1.3]}))
+            self.figure.subplots_adjust(left=.09, right=.985, top=.91, bottom=.07, hspace=.45)
+        else:
+            self.figure = Figure(figsize=(10, 4.5))
+            self.canvas = FigureCanvasQTAgg(self.figure)
+            self.canvas.setMinimumHeight(450)
+            self.axes = [self.figure.subplots()]
+            self.figure.subplots_adjust(left=.09, right=.985, top=.86, bottom=.12)
         plot_layout = QHBoxLayout()
         plot_layout.setContentsMargins(0, 0, 0, 0)
         plot_layout.setSpacing(0)
-        if all_plots:
-            controls.setContentsMargins(0, 0, 8, 0)
-            plot_layout.addLayout(controls, 1)
-        else:
-            plot_layout.addStretch(1)
+        controls.setContentsMargins(0, 0, 8, 0)
+        plot_layout.addLayout(controls, 1)
         plot_layout.addWidget(self.canvas, 8)
         plot_layout.addStretch(1)
         layout.addLayout(plot_layout)
         self.live_plot = LivePlot(self.figure, self.axes)
-        # Rates, merged breaths and recording advance at the original cadence;
-        # only the drawing runs faster.
-        self.process_interval_s = .3 if all_plots else .15
+        self.plot_title = COMBINED_TITLE
+        # Rates, merged breaths and recording advance every 0.3 s; only the
+        # drawing runs faster.
+        self.process_interval_s = .3
         self.last_process = 0.0
         self.timer = QTimer(self)
         self.timer.setInterval(FRAME_INTERVAL_MS)
@@ -135,6 +161,7 @@ class SensingPanel(QGroupBox):
         self.stop_recording()
         self.record = fsr.Recording(_NoWriter(), _NoWriter())
         self.last_received = None
+        self.live_rate.reset()
         self.refresh_plots()
 
     def clear_data(self):
@@ -176,9 +203,21 @@ class SensingPanel(QGroupBox):
                     self.record_status.setText(f"Recording failed: {exc}")
         stale = self.last_received is None or time.monotonic() - self.last_received > 1
         self.live_plot.draw(self.record, stale=stale,
-                            suptitle="NO SENSOR DATA" if stale else "Dual FSR: timestamp-based OR fusion")
+                            suptitle="NO SENSOR DATA" if stale else self.plot_title)
         if not process:
             return
+        # No sensor data: show -- at once. Otherwise the estimator may hold a value (gray).
+        rate = None if stale else self.live_rate.update(self.record)
+        bpm = None if rate is None else rate.bpm
+        self.rate_label.setText(f"Rate (FFT, {RATE_WINDOW_S:.0f} s): " +
+                                ("-- /min" if bpm is None else f"{bpm:.1f} /min"))
+        style = RATE_HELD_STYLE if rate is not None and rate.held else RATE_STYLE
+        if self.rate_label.styleSheet() != style:
+            self.rate_label.setStyleSheet(style)
+        # Counting method (breath_rate.CountRate, run inside Recording.advance()).
+        count = latest_count_rate(self.record)
+        self.count_label.setText(f"Rate (count, {COUNT_WINDOW_S:.0f} s): " + (
+            f"{count:.1f} /min" if not stale and math.isfinite(count) else "-- /min"))
         # Only a live window is needed here; leave algorithm state untouched.
         lo = self.record.now - fsr.LIVE_WINDOW_S
         epoch = self.record.epoch

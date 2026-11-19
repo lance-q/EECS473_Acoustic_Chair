@@ -13,8 +13,13 @@ from laptop_interface.gui import MainWindow
 from laptop_interface.tests.test_serial_stream import frame
 
 
+# Long enough that the peak pair at samples 96/207 is past the fusion delay.
+SAMPLES = 640
+
+
 class FakeSerial:
-    def __init__(self):
+    def __init__(self, transducer_count=3):
+        self.transducer_count = transducer_count
         self.pending = bytearray()
         self.writes = []
 
@@ -40,8 +45,9 @@ class FakeSerial:
     def write(self, data):
         self.writes.append(bytes(data))
         if b"INFO\n" in data:
-            self.pending.extend(b"OK\nINFO,3,4000,500,500\nSTATE,3,0\n")
-            for i in range(320):
+            count = self.transducer_count
+            self.pending.extend(f"OK\nINFO,{count},4000,500,500\nSTATE,{count},0\n".encode())
+            for i in range(SAMPLES):
                 tick = 10000 + i * 1000 // 120
                 first_peak, second_peak = i == 96, i == 207
                 self.pending.extend(frame(
@@ -81,7 +87,7 @@ class GuiFsrIntegrationTests(unittest.TestCase):
                 self.assertTrue(pump_until(
                     self.app,
                     lambda: window.device_info is not None
-                    and all(len(rows) >= 320 for rows in window.sensing.record.samples)
+                    and all(len(rows) >= SAMPLES for rows in window.sensing.record.samples)
                     and "Device reports" in window.command_status.text(),
                 ))
                 self.assertEqual(window.device_info.transducer_count, 3)
@@ -89,14 +95,19 @@ class GuiFsrIntegrationTests(unittest.TestCase):
                 self.assertEqual(window.sensing.record.samples[0][-1][4], 2650)
                 self.assertEqual(window.sensing.record.samples[1][-1][4], 2048)
                 window.sensing.refresh_plots()
-                self.assertEqual(len(window.sensing.axes), 3)
-                self.assertIn("PA0", window.sensing.axes[0].get_title())
-                self.assertIn("PA4", window.sensing.axes[1].get_title())
-                self.assertAlmostEqual(window.sensing.axes[0].lines[0].get_ydata()[-1], 123.456)
-                self.assertAlmostEqual(window.sensing.axes[1].lines[0].get_ydata()[-1], 98.765)
+                axes = window.sensing.axes
+                # Main window: one panel with both filtered signals and their MCU peaks.
+                self.assertEqual(len(axes), 1)
+                lines = {line.get_gid(): line for line in axes[0].lines}
+                self.assertAlmostEqual(lines["filtered0"].get_ydata()[-1], 123.456)
+                self.assertAlmostEqual(lines["filtered1"].get_ydata()[-1], 98.765)
+                self.assertEqual(len(lines["peak0"].get_xdata()), 1)
+                self.assertEqual(len(lines["peak1"].get_xdata()), 1)
+                # Merged breaths are still found (and counted) but not drawn.
                 self.assertEqual(len(window.sensing.record.events), 1)
                 self.assertEqual(window.sensing.record.events[0][2], "1+2")
-                self.assertEqual([t.get_text() for t in window.sensing.axes[2].texts], ["1+2"])
+                self.assertEqual(window.sensing.rate_label.text(), "Rate (FFT, 20 s): -- /min")
+                self.assertEqual(window.sensing.count_label.text(), "Rate (count, 30 s): -- /min")
                 self.assertTrue(any(b"INFO\n" in payload for payload in device.writes))
 
                 old_record, worker = window.sensing.record, window.worker
@@ -109,7 +120,6 @@ class GuiFsrIntegrationTests(unittest.TestCase):
                 self.assertEqual(window.sensing.record.events, [])
                 self.assertEqual(window.sensing.record.fusion.pending, [])
                 self.assertEqual(len(window.sensing.axes[0].lines), 0)
-                self.assertEqual(len(window.sensing.axes[2].texts), 0)
                 window.sensing.receive((1, 500, 20000, 1500, 1, 1499000, 1499000,
                                         0, 0, -1, 0, 0))
                 self.assertEqual(window.sensing.record.origin, 20000)

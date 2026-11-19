@@ -1,4 +1,4 @@
-"""Test the preset respiration loop alongside all standalone FSR plots."""
+"""Test the preset respiration loop alongside the FSR plots and breathing rates."""
 
 from pathlib import Path
 import sys
@@ -14,7 +14,7 @@ from laptop_interface.gui import MainWindow
 
 class RespirationTestWindow(MainWindow):
     def __init__(self):
-        super().__init__(all_fsr_plots=True)
+        super().__init__(show_raw=True)
         self.setWindowTitle("Acoustic Chair · Respiration Loop Test")
         self.pages.setCurrentWidget(self.respiration)
         for frequency, amplitude, duration in self.respiration_fields:

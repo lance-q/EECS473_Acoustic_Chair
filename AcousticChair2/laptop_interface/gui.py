@@ -1,10 +1,10 @@
 """Desktop orchestration; serial I/O is delegated to SerialWorker."""
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
     QComboBox, QPushButton, QCheckBox, QLabel,
-    QScrollArea, QSizePolicy, QTabWidget, QSpinBox,
+    QScrollArea, QSizePolicy, QTabWidget, QSpinBox, QSlider,
 )
 from .protocol import parse_device_info, parse_device_state, start_all
 from .serial_comm import SerialWorker, available_ports
@@ -13,7 +13,7 @@ from .sensing import SensingPanel
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, frequency_min=20, frequency_max=250, *, all_fsr_plots=False):
+    def __init__(self, frequency_min=20, frequency_max=250, show_raw=False):
         super().__init__()
         self.setWindowTitle("Acoustic Chair · Laptop Interface")
         self.resize(1100, 780)
@@ -63,7 +63,7 @@ class MainWindow(QMainWindow):
         self.zone_grid = QGridLayout()
         self.zone_grid.setVerticalSpacing(4)
         self.zones = []
-        self.configure_zones(3, frequency_min, frequency_max)
+        self.configure_zones(4, frequency_min, frequency_max)
         controls_layout.addLayout(self.zone_grid)
         buttons = QHBoxLayout()
         self.start_all_button = QPushButton("Start all enabled zones")
@@ -82,29 +82,46 @@ class MainWindow(QMainWindow):
         self.pages.addTab(self.controls, "Manual control")
         self.respiration = QWidget()
         grid = QGridLayout(self.respiration)
-        grid.addWidget(QLabel("A -> B -> C -> B -> A; updates apply at next zone"), 0, 0, 1, 4)
+        grid.addWidget(QLabel("A -> B -> C -> D -> C -> B -> A; updates apply at next zone"), 0, 0, 1, 7)
+        # Each parameter is a slider plus an editable spin box, like the manual page.
+        # Preset: 50 Hz, 20 % amplitude, 2000 ms per zone.
         self.respiration_fields = []
-        for col, label in enumerate(("Zone", "Frequency (Hz)", "Amplitude (%)", "Duration (ms)")):
-            grid.addWidget(QLabel(label), 1, col)
-        for row, name in enumerate("ABC", 2):
+        self.respiration_sliders = []
+        grid.addWidget(QLabel("Zone"), 1, 0)
+        for index, label in enumerate(("Frequency (Hz)", "Amplitude (%)", "Duration (ms)")):
+            grid.addWidget(QLabel(label), 1, 1 + 2 * index, 1, 2)
+        presets = ((frequency_min, frequency_max, min(max(50, frequency_min), frequency_max), 1),
+                   (0, 100, 20, 1),
+                   (101, 600000, 2000, 100))
+        for row, name in enumerate("ABCD", 2):
             grid.addWidget(QLabel(name), row, 0)
-            fields = []
-            for col, (low, high, value) in enumerate(((frequency_min, frequency_max, 50), (0, 100, 0), (101, 600000, 2000)), 1):
+            fields, sliders = [], []
+            for index, (low, high, value, step) in enumerate(presets):
+                slider = QSlider(Qt.Orientation.Horizontal)
+                slider.setRange(low, high)
+                slider.setSingleStep(step)
+                slider.setPageStep(step * 10)
                 field = QSpinBox()
                 field.setRange(low, high)
+                field.setSingleStep(step)
+                slider.valueChanged.connect(field.setValue)
+                field.valueChanged.connect(slider.setValue)
                 field.setValue(value)
-                grid.addWidget(field, row, col)
+                grid.addWidget(slider, row, 1 + 2 * index)
+                grid.addWidget(field, row, 2 + 2 * index)
                 fields.append(field)
+                sliders.append(slider)
             self.respiration_fields.append(fields)
+            self.respiration_sliders.append(sliders)
         start = QPushButton("Start / Apply parameters")
         start.clicked.connect(self.start_respiration)
-        grid.addWidget(start, 6, 1, 1, 2)
+        grid.addWidget(start, 7, 1, 1, 3)
         stop = QPushButton("Stop loop")
         stop.clicked.connect(lambda: self.send_commands(["STOP_ALL"]))
-        grid.addWidget(stop, 6, 3)
+        grid.addWidget(stop, 7, 4, 1, 3)
         self.pages.addTab(self.respiration, "Respiration loop")
         layout.addWidget(self.pages)
-        self.sensing = SensingPanel(self, all_plots=all_fsr_plots)
+        self.sensing = SensingPanel(self, show_raw=show_raw)
         layout.addWidget(self.sensing)
         self.refresh_ports()
         self.update_controls()
@@ -202,10 +219,12 @@ class MainWindow(QMainWindow):
         self.controls.setEnabled(self.online and
                                  (self.simulation.isChecked() or self.device_info is not None))
         ready = self.online and not self.simulation.isChecked()
-        self.respiration.setEnabled(ready and self.device_info is not None and len(self.zones) >= 3)
+        self.respiration.setEnabled(ready and self.device_info is not None and len(self.zones) >= 4)
         if self.device_info:
-            for fields in self.respiration_fields:
-                fields[0].setMaximum(min(self.frequency_max, self.device_info.max_frequency_hz))
+            maximum = min(self.frequency_max, self.device_info.max_frequency_hz)
+            for fields, sliders in zip(self.respiration_fields, self.respiration_sliders):
+                fields[0].setMaximum(maximum)
+                sliders[0].setMaximum(maximum)
 
     def start_respiration(self):
         for zone in self.zones:
@@ -220,7 +239,7 @@ class MainWindow(QMainWindow):
         self.sensing.reset()
         self.command_error = ""
         if self.simulation.isChecked():
-            self.configure_zones(3, self.frequency_min, self.frequency_max)
+            self.configure_zones(4, self.frequency_min, self.frequency_max)
             self.online = True
             self.connection_status.setText("SIMULATION · control preview; no hardware connected")
         else:

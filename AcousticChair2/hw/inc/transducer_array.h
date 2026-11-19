@@ -93,16 +93,17 @@ void TransducerArray_StopAll(void);
 bool TransducerArray_IsPlaying(TransducerChannel channel);
 
 /**
- * @brief Play A-B-C-B repeatedly, returning to A, with independent playback settings.
- * @param configs Non-NULL array of three configurations, ordered A through C.
+ * @brief Play A-B-C-D-C-B repeatedly, returning to A, with independent playback settings.
+ * @param configs Non-NULL array of RESPIRATION_ZONE_COUNT configurations, ordered A through D.
  *   Each duration includes the configured soft start and soft-stop tail and
  *   must exceed their combined duration.
  * @param cycles Number of complete sequences; zero repeats indefinitely.
  * @return HAL_OK when accepted, HAL_ERROR for invalid settings.
  * @note Nonblocking. Call Respiration_Poll from main. Updating an active loop
- * applies settings at the next zone boundary without resetting A-B-C-B order.
+ * applies settings at the next zone boundary without resetting A-B-C-D-C-B order.
  */
-HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[3],
+#define RESPIRATION_ZONE_COUNT 4U
+HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[RESPIRATION_ZONE_COUNT],
                                     uint32_t cycles);
 
 void Respiration_Poll(void);

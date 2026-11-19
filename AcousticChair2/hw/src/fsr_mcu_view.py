@@ -11,9 +11,19 @@ import struct
 import threading
 import time
 
+import sys
+
 import numpy as np
 import matplotlib.pyplot as plt
 import serial
+
+# The counting breathing rate lives in laptop_interface/breath_rate.py, shared
+# with the desktop interface.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from laptop_interface.breath_rate import (COUNT_WINDOW_S as RATE_WINDOW_S,
+                                          COUNT_MIN_OBSERVATION_S as RATE_MIN_OBSERVATION_S,
+                                          CountRate)
 
 if __package__:
     from .fsr_breath_estimator import (WINDOW_SECONDS as PERIODIC_WINDOW_S,
@@ -33,10 +43,12 @@ MAX_SAMPLE_INTERVAL_MS = 12
 PLOT_REFRESH_S = 0.2
 FILTER_LABEL = "BW4 0.4 Hz"  # Display only; the MCU controls the filter.
 MATCH_WINDOW_S = 1.2  # Maximum peak-time separation between different sensors.
-DETECTOR_LOOKAHEAD_S = 0.65  # MCU needs about 0.5 s to confirm a local maximum.
+# Longest delay between a peak and its report by the MCU. The hysteresis
+# detector confirms a peak once the signal has fallen FSR_PEAK_PROMINENCE below
+# it (typically 0.3-1 s, longer for slow, shallow breaths) and discards peaks
+# older than FSR_PEAK_MAX_DELAY_MS (2.5 s, fsr.h). Keep this a little longer.
+DETECTOR_LOOKAHEAD_S = 2.65
 FUSION_DELAY_S = MATCH_WINDOW_S + DETECTOR_LOOKAHEAD_S
-RATE_WINDOW_S = 30.0
-RATE_MIN_OBSERVATION_S = 15.0
 LIVE_WINDOW_S = 30.0
 FIELDS = "channel,seq,t_ms,raw_adc,ok,filtered_milli,postguard_milli,movement,peak,bpm_milli,peak_t_ms,peak_value_milli".split(",")
 FRAME_MAGIC = b"\xa5\x5a"
@@ -118,12 +130,9 @@ class Recording:
         self.previous = [None, None]
         self.latest = [None, None]
         self.recent_ticks = [deque(maxlen=2 * SAMPLE_RATE_HZ) for _ in range(2)]
-        self.quality = deque()
         self.fusion = Fusion()
-        self.rate_events = deque()
-        self.rate_start = None
+        self.count_rate = CountRate(FUSION_DELAY_S)
         self.now = 0.0
-        self.last_rate_time = -1.0
         self.last_periodic_time = -1.0
 
     def ingest(self, row):
@@ -137,11 +146,8 @@ class Recording:
             self.latest = [None, None]
             for ticks in self.recent_ticks:
                 ticks.clear()
-            self.quality.clear()
             self.fusion = Fusion()
-            self.rate_events.clear()
-            self.rate_start = None
-            self.last_rate_time = -1.0
+            self.count_rate.reset()
             self.last_periodic_time = -1.0
             prev = None
         if prev and seq == prev[0]:
@@ -150,7 +156,7 @@ class Recording:
         gap = prev is not None and (seq != prev[0] + 1 or not MIN_SAMPLE_INTERVAL_MS <= tick - prev[1] <= MAX_SAMPLE_INTERVAL_MS)
         prior_times = [s[0] for s in self.latest if s is not None]
         if prior_times and t - max(prior_times) > 0.15:
-            self.quality.append((max(prior_times) + 0.15, False))
+            self.count_rate.add_usable(max(prior_times) + 0.15, False)
         if gap:
             self.samples[i].append((self.epoch, t, np.nan, np.nan, np.nan))
         self.samples[i].append((self.epoch, t, filt / 1000 if ok else np.nan,
@@ -172,7 +178,7 @@ class Recording:
         # One healthy, recent sensor is sufficient for the OR observation interval.
         valid = any(s is not None and 0 <= self.now - s[0] <= 0.15 and s[1]
                     for s in self.latest)
-        self.quality.append((self.now, valid))
+        self.count_rate.add_usable(self.now, valid)
 
     def _advance_periodic_rate(self):
         if self.now < PERIODIC_WINDOW_S or (self.last_periodic_time >= 0 and
@@ -204,26 +210,13 @@ class Recording:
         for event in self.fusion.advance(self.now):
             self.events.append((self.epoch,) + event)
             self.event_writer.writerow((self.epoch,) + event)
-            self.rate_events.append(event[0])
-        horizon = self.now - FUSION_DELAY_S
-        if horizon < 0 or horizon <= self.last_rate_time:
+            self.count_rate.add_breath(event[0])
+        result = self.count_rate.update(self.now)
+        if result is None:
             return
-        while self.quality and self.quality[0][0] <= horizon:
-            qt, valid = self.quality.popleft()
-            if not valid:
-                self.rate_start = None
-            elif self.rate_start is None:
-                self.rate_start = qt
-        cutoff = max(self.rate_start if self.rate_start is not None else horizon,
-                     horizon - RATE_WINDOW_S)
-        while self.rate_events and self.rate_events[0] <= cutoff:
-            self.rate_events.popleft()
-        elapsed = horizon - cutoff
-        rate = (60 * sum(p <= horizon for p in self.rate_events) / elapsed
-                if self.rate_start is not None and elapsed >= RATE_MIN_OBSERVATION_S else np.nan)
+        horizon, rate = result
         self.rates.append((self.epoch, horizon, rate))
         self.rate_writer.writerow((self.epoch, horizon, rate))
-        self.last_rate_time = horizon
 
 
 def desktop_path():

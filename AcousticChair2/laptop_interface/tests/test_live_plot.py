@@ -8,7 +8,7 @@ from matplotlib.figure import Figure
 import numpy as np
 
 from hw.src import fsr_mcu_view as fsr
-from laptop_interface.live_plot import LivePlot, draw_sensing
+from laptop_interface.live_plot import LivePlot, draw_combined
 
 
 class Writer:
@@ -17,13 +17,18 @@ class Writer:
 
 
 def make_axes(count):
-    figure = Figure(figsize=(8, 8 if count == 6 else 4))
+    figure = Figure(figsize=(8, 8 if count == 3 else 4))
     FigureCanvasAgg(figure)
-    return figure, figure.subplots(count, 1, sharex=True)
+    return figure, list(np.atleast_1d(figure.subplots(count, 1, sharex=True)))
 
 
 class LivePlotTests(unittest.TestCase):
-    def check(self, count):
+    def test_fast_frames_match_full_redraw(self):
+        for count in (3, 1):          # respiration test (with raw) and main window
+            with self.subTest(axes=count):
+                self.check_fast_frames(count)
+
+    def check_fast_frames(self, count):
         figure, axes = make_axes(count)
         _, reference = make_axes(count)
         live = LivePlot(figure, axes)
@@ -44,7 +49,7 @@ class LivePlotTests(unittest.TestCase):
             before = live.signature
             live.draw(record, stale=stale, suptitle="title")
             fast_frames += before == live.signature
-            draw_sensing(reference, record, stale=stale)
+            draw_combined(reference, record, stale=stale)
             for actual, expected in zip(axes, reference):
                 self.assertEqual(actual.get_title(), expected.get_title())
                 self.assertEqual(actual.get_xlim(), expected.get_xlim())
@@ -59,18 +64,21 @@ class LivePlotTests(unittest.TestCase):
                                  [t.get_text() for t in expected.texts])
         self.assertGreater(fast_frames, 10)
 
-    def test_all_plots(self):
-        self.check(6)
-
-    def test_compact_plots(self):
-        self.check(3)
-
     def test_empty_record_has_no_lines(self):
         figure, axes = make_axes(3)
         live = LivePlot(figure, axes)
         live.draw(fsr.Recording(Writer(), Writer()), stale=True)
         self.assertEqual(len(axes[0].lines), 0)
         self.assertEqual(len(axes[2].texts), 0)
+
+    def test_main_window_layout_has_no_raw_lines(self):
+        figure, axes = make_axes(1)
+        record = fsr.Recording(Writer(), Writer())
+        for seq in range(240):
+            record.ingest((1, seq, seq * 8, 2000, 1, 2000000, 2000000, 0, 0, -1, 0, 0))
+        record.advance()
+        LivePlot(figure, axes).draw(record)
+        self.assertEqual({line.get_gid() for line in axes[0].lines}, {"filtered0", "movement0"})
 
 
 if __name__ == "__main__":

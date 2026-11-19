@@ -1,10 +1,10 @@
-"""Fast redraw of the FSR plots.
+"""FSR plots of the desktop interface, redrawn quickly.
 
-The first frame, and any frame where the set of plot elements changes, is drawn
-by the standalone viewer's own drawing code, so the plots look exactly the same.
-Frames in between only move the existing lines, axes and titles and redraw those
-on top of a cached background, which is several times faster than clearing and
-rebuilding every axis.
+Both filtered signals with the MCU's detected peaks, optionally followed by a
+panel for each raw signal (one axis: filtered only; three axes: with raw). The first frame, and any frame where the set of plot elements changes,
+is drawn completely by draw_combined(). Frames in between only move the existing
+lines, axes and titles and redraw those on top of a cached background, which is
+several times faster than clearing and rebuilding every axis.
 """
 
 from bisect import bisect_left
@@ -14,47 +14,90 @@ import numpy as np
 from hw.src import fsr_mcu_view as fsr
 
 
-def draw_sensing(axes, record, full=False, stale=False):
-    """Reuse either the standalone viewer's complete or compact plots."""
-    if len(axes) == 6:
-        fsr.draw(axes, record, full=full, stale=stale)
-    else:
-        fsr.draw_filtered_fusion(axes, record, full=full)
-        axes[2].set_xlabel("Board time in current epoch (s)")
+COLORS = ("tab:blue", "tab:orange")
+COMBINED_TITLE = "Dual FSR: filtered signals and MCU peaks"
+
+
+def _window(record):
+    lo = max(0, record.now - fsr.LIVE_WINDOW_S)
+    return record.epoch, lo, max(1, record.now + 0.1)
+
+
+def raw_title(record, i, stale):
+    """Raw panel title with the measured sample rate, as in the standalone viewer."""
+    ticks = record.recent_ticks[i]
+    measured = ((len(ticks) - 1) * 1000 / (ticks[-1] - ticks[0])
+                if len(ticks) > 1 and ticks[-1] > ticks[0] else None)
+    rate_text = f"{measured:.1f} Hz" if measured is not None and not stale else "-- Hz"
+    return f"FSR{i+1} / {fsr.CHANNEL_PINS[i]} | Raw ADC | {rate_text}"
+
+
+def draw_combined(axes, record, stale=False):
+    """Both filtered signals with MCU peaks; with three axes, then each raw signal.
+
+    Merged breaths and respiration rate are still computed (and recorded) but not shown.
+    """
+    epoch, lo, hi = _window(record)
+    for ax in axes:
+        ax.clear()
+        ax.grid(alpha=.25)
+        ax.set_xlim(lo, hi)
+    filtered_ax = axes[0]
+    show_raw = len(axes) >= 3
+    movement_label, peak_label, any_rows = "Movement", "Detected peak", False
+    for i in range(2):
+        rows = record.samples[i][bisect_left(record.samples[i], (epoch, lo)):]
+        peaks = record.peaks[i][bisect_left(record.peaks[i], (epoch, lo)):]
+        raw_ax = axes[1 + i] if show_raw else None
+        if rows:
+            any_rows = True
+            a = np.asarray(rows)
+            filtered_ax.plot(a[:, 1], a[:, 2], lw=.9, color=COLORS[i],
+                             label=f"FSR{i+1} filtered", gid=f"filtered{i}")
+            moving = a[:, 3] == 1
+            filtered_ax.plot(a[moving, 1], a[moving, 2], ".", color="orange",
+                             label=movement_label, gid=f"movement{i}")
+            movement_label = "_nolegend_"
+            if show_raw:
+                raw_ax.plot(a[:, 1], a[:, 4], lw=.9, color=COLORS[i], label="Raw ADC", gid=f"raw{i}")
+                raw_ax.legend(loc="upper left", fontsize=8)
+        if peaks:
+            p = np.asarray(peaks)
+            filtered_ax.plot(p[:, 1], p[:, 2], "rx", label=peak_label, gid=f"peak{i}")
+            peak_label = "_nolegend_"
+        if show_raw:
+            raw_ax.set(title=raw_title(record, i, stale), ylabel="ADC counts")
+    filtered_ax.set(title=f"FSR1 / {fsr.CHANNEL_PINS[0]} and FSR2 / {fsr.CHANNEL_PINS[1]}"
+                          f" | {fsr.FILTER_LABEL}", ylabel="ADC counts")
+    if any_rows:
+        # Legend order: signals, then peaks, then movement.
+        order = {"filtered0": 0, "filtered1": 1, "peak0": 2, "peak1": 2, "movement0": 3, "movement1": 3}
+        handles = sorted((line for line in filtered_ax.lines if not line.get_label().startswith("_")),
+                         key=lambda line: order[line.get_gid()])
+        filtered_ax.legend(handles=handles, loc="upper left", fontsize=8, ncols=2)
+    axes[-1].set_xlabel("Board time in current epoch (s)")
 
 
 class LivePlot:
+    """Fast redraw of draw_combined()."""
+
     def __init__(self, figure, axes):
         self.figure, self.axes = figure, list(axes)
-        self.all_plots = len(self.axes) == 6
-        if self.all_plots:
-            self.filtered_axes = (self.axes[1], self.axes[3])
-            self.raw_axes = (self.axes[0], self.axes[2])
-            self.fusion_ax, self.rate_ax = self.axes[4], self.axes[5]
-        else:
-            self.filtered_axes = (self.axes[0], self.axes[1])
-            self.raw_axes, self.fusion_ax, self.rate_ax = (), self.axes[2], None
         self.signature = None
         self.background = None
         self.suptitle = None
         self.figure.canvas.mpl_connect("draw_event", self._on_draw)
 
-    # ----- structure ---------------------------------------------------
     def _signature(self, record, stale, suptitle):
-        epoch = record.epoch
-        lo = max(0, record.now - fsr.LIVE_WINDOW_S)
+        epoch, lo, _ = _window(record)
         parts = [stale, suptitle, self.figure.canvas.get_width_height()]
         for i in range(2):
             parts.append(len(record.samples[i]) > bisect_left(record.samples[i], (epoch, lo)))
             parts.append(len(record.peaks[i]) > bisect_left(record.peaks[i], (epoch, lo)))
-        if self.all_plots:
-            parts.append(len(record.rates) > bisect_left(record.rates, (epoch, lo)))
-            parts.append(len(record.periodic_rates) > bisect_left(record.periodic_rates, (epoch, lo)))
         return tuple(parts)
 
     def _rebuild(self, record, stale, suptitle):
-        """Draw with the reference code, then keep its artists for fast frames."""
-        draw_sensing(self.axes, record, stale=stale)
+        draw_combined(self.axes, record, stale=stale)
         if suptitle is not None:
             self.figure.suptitle(suptitle)
         for ax in self.axes:
@@ -62,46 +105,31 @@ class LivePlot:
                 artist.set_animated(True)
             if ax.get_legend() is not None:
                 ax.get_legend().set_animated(True)
-        self.span = self.fusion_ax.patches[0]
 
-    @staticmethod
-    def _line(ax, label):
-        return next((line for line in ax.lines if line.get_label() == label), None)
-
-    # ----- per-frame data ----------------------------------------------
     def _update(self, record, stale):
-        """Move the kept artists to the current data; mirrors fsr.draw()."""
-        epoch = record.epoch
-        lo = max(0, record.now - fsr.LIVE_WINDOW_S)
-        hi = max(1, record.now + 0.1)
+        """Move the kept artists to the current data; mirrors draw_combined()."""
+        epoch, lo, hi = _window(record)
+        lines = {line.get_gid(): line for ax in self.axes for line in ax.lines}
+        show_raw = len(self.axes) >= 3
         for ax in self.axes:
             ax.set_xlim(lo, hi)
         for i in range(2):
             rows = record.samples[i][bisect_left(record.samples[i], (epoch, lo)):]
             peaks = record.peaks[i][bisect_left(record.peaks[i], (epoch, lo)):]
-            ax = self.filtered_axes[i]
-            a = np.asarray(rows) if rows else None
-            if a is not None:
-                self._line(ax, "Filtered ADC").set_data(a[:, 1], a[:, 2])
+            if rows:
+                a = np.asarray(rows)
+                lines[f"filtered{i}"].set_data(a[:, 1], a[:, 2])
                 moving = a[:, 3] == 1
-                self._line(ax, "Movement").set_data(a[moving, 1], a[moving, 2])
+                lines[f"movement{i}"].set_data(a[moving, 1], a[moving, 2])
+                if show_raw:
+                    lines[f"raw{i}"].set_data(a[:, 1], a[:, 4])
             if peaks:
                 p = np.asarray(peaks)
-                self._line(ax, "Detected peak").set_data(p[:, 1], p[:, 2])
+                lines[f"peak{i}"].set_data(p[:, 1], p[:, 2])
+            if show_raw:
+                self.axes[1 + i].set_title(raw_title(record, i, stale))
+        for ax in self.axes:
             self._rescale(ax)
-            if self.raw_axes:
-                raw_ax = self.raw_axes[i]
-                if a is not None:
-                    self._line(raw_ax, "Raw ADC").set_data(a[:, 1], a[:, 4])
-                ticks = record.recent_ticks[i]
-                measured = ((len(ticks) - 1) * 1000 / (ticks[-1] - ticks[0])
-                            if len(ticks) > 1 and ticks[-1] > ticks[0] else None)
-                rate_text = f"{measured:.1f} Hz" if measured is not None and not stale else "-- Hz"
-                raw_ax.set_title(f"FSR{i+1} / {fsr.CHANNEL_PINS[i]} | Raw ADC | {rate_text}")
-                self._rescale(raw_ax)
-        self._update_fusion(record, epoch, lo, hi)
-        if self.rate_ax is not None:
-            self._update_rate(record, epoch, lo, stale)
 
     @staticmethod
     def _rescale(ax):
@@ -109,45 +137,6 @@ class LivePlot:
         if ax.lines:
             ax.relim()
             ax.autoscale_view(scalex=False)
-
-    def _update_fusion(self, record, epoch, lo, hi):
-        ax = self.fusion_ax
-        for text in list(ax.texts):
-            text.remove()
-        events = record.events[bisect_left(record.events, (epoch, lo)):]
-        xs, ys = [lo], [0]
-        for _, t, source, _, _ in events:
-            xs.extend([t, t, t + .05, t + .05])
-            ys.extend([0, 1, 1, 0])
-            ax.annotate(source, (t, 1), fontsize=7, xytext=(0, 3),
-                        textcoords="offset points", animated=True)
-        xs.append(hi)
-        ys.append(0)
-        ax.lines[0].set_data(xs, ys)
-        self.span.remove()
-        self.span = ax.axvspan(max(lo, record.now - fsr.FUSION_DELAY_S), hi,
-                               color="gray", alpha=.15, animated=True)
-
-    def _update_rate(self, record, epoch, lo, stale):
-        ax = self.rate_ax
-        rates = record.rates[bisect_left(record.rates, (epoch, lo)):]
-        periodic = record.periodic_rates[bisect_left(record.periodic_rates, (epoch, lo)):]
-        value, source = "--", "waiting for 30 s"
-        if rates:
-            a = np.asarray(rates)
-            self._line(ax, "Previous OR count").set_data(a[:, 1], a[:, 2])
-        if periodic:
-            self._line(ax, "Periodic estimate").set_data([r[1] for r in periodic],
-                                                         [r[2] for r in periodic])
-            source = periodic[-1][4]
-            if np.isfinite(periodic[-1][2]) and not stale:
-                value = f"{periodic[-1][2]:.1f}"
-            elif stale:
-                source = "no UART data"
-        ax.set_title(f"Periodic breathing estimate: {value} /min | {source} | 30 s window (experimental)")
-        ax.set_autoscaley_on(True)
-        self._rescale(ax)
-        ax.set_ylim(bottom=0)
 
     # ----- drawing -----------------------------------------------------
     def _on_draw(self, event):

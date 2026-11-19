@@ -1,6 +1,7 @@
 #include "fsr.h"
 #include <string.h>
 #include <math.h>
+#include <float.h>
 /* Fourth-order Butterworth low-pass, 0.4 Hz cutoff at 120 samples/s. */
 static const float sos[2][6] = {
     {1.170289825342e-08f, 2.340579650685e-08f, 1.170289825342e-08f, 1.000000000000e+00f, -1.961607646507e+00f, 9.620379538530e-01f},
@@ -13,12 +14,15 @@ static const float initial_state[2][2] = {
 
 static ADC_HandleTypeDef *adc;
 typedef struct {
-    float state[2][2], history[FSR_HISTORY_SAMPLES], window[FSR_PEAK_WINDOW_SAMPLES];
-    uint32_t times[FSR_PEAK_WINDOW_SAMPLES];
+    float state[2][2], history[FSR_HISTORY_SAMPLES];
     uint32_t previous_time, last_peak;
-    unsigned history_index, window_count;
+    unsigned history_index;
     float safe_value, bpm;
-    uint8_t initialized, have_peak;
+    /* Peak detector: trough while rising is awaited, candidate peak while a
+     * fall is awaited (seeking_peak set). */
+    float trough, candidate;
+    uint32_t candidate_time;
+    uint8_t initialized, have_peak, seeking_peak;
 } FSR_State;
 static FSR_State sensors[2];
 
@@ -31,7 +35,9 @@ typedef struct {
 
 static void resetFSR(FSR_State *fsr)
 {
-    fsr->window_count=0;
+    /* Restart the detector; the next sample becomes the trough. */
+    fsr->seeking_peak=0;
+    fsr->trough=FLT_MAX;
     fsr->have_peak=0;
     fsr->bpm=-1.0f;
 }
@@ -124,34 +130,38 @@ static void CaptureChannel(unsigned channel, FSR_Sample *sample)
         if(movement)resetFSR(fsr);
         else {
             if(fsr->have_peak && (uint32_t)(stamp-fsr->last_peak)>=15500U) resetFSR(fsr);
-            if(fsr->window_count==FSR_PEAK_WINDOW_SAMPLES) {
-                memmove(fsr->window,fsr->window+1,(FSR_PEAK_WINDOW_SAMPLES-1U)*sizeof(float));
-                memmove(fsr->times,fsr->times+1,(FSR_PEAK_WINDOW_SAMPLES-1U)*sizeof(uint32_t));
-                fsr->window_count=FSR_PEAK_WINDOW_SAMPLES-1U;
-            }
-            fsr->window[fsr->window_count]=guarded;
-            fsr->times[fsr->window_count]=stamp;
-            fsr->window_count++;
-            if(fsr->window_count==FSR_PEAK_WINDOW_SAMPLES) {
-                float center=fsr->window[FSR_PEAK_RADIUS_SAMPLES], left=fsr->window[0],
-                      right=fsr->window[FSR_PEAK_RADIUS_SAMPLES+1U];
-                unsigned maximum=1;
-                for(unsigned j=0;j<FSR_PEAK_WINDOW_SAMPLES;j++) {
-                    /* Select the last sample of a flat peak at high sample rates. */
-                    if((j<FSR_PEAK_RADIUS_SAMPLES && fsr->window[j]>center) ||
-                       (j>FSR_PEAK_RADIUS_SAMPLES && fsr->window[j]>=center))maximum=0;
-                    if(j<FSR_PEAK_RADIUS_SAMPLES && fsr->window[j]<left)left=fsr->window[j];
-                    if(j>FSR_PEAK_RADIUS_SAMPLES && fsr->window[j]<right)right=fsr->window[j];
+            if(guarded<FSR_PRESENCE_MIN) resetFSR(fsr);   // empty seat: no peaks
+            else if(!fsr->seeking_peak) {
+                // Follow the trough down; a rise of the prominence starts a peak.
+                if(guarded<fsr->trough) fsr->trough=guarded;
+                if(guarded-fsr->trough>=FSR_PEAK_PROMINENCE) {
+                    fsr->seeking_peak=1;
+                    fsr->candidate=guarded;
+                    fsr->candidate_time=stamp;
                 }
-                uint32_t distance=fsr->times[FSR_PEAK_RADIUS_SAMPLES]-fsr->last_peak;
-                if(maximum && center-left>=FSR_MIN_LOCAL_HEIGHT && center-right>=FSR_MIN_LOCAL_HEIGHT &&
-                   (!fsr->have_peak || distance>800U)) {
-                    peak=1;peak_stamp=fsr->times[FSR_PEAK_RADIUS_SAMPLES];peak_value=center;
-                    if(fsr->have_peak && distance<15000U) {
-                        float instant=60000.0f/distance;
-                        fsr->bpm=fsr->bpm<0 ? instant : .7f*fsr->bpm+.3f*instant;
+            }
+            else {
+                // Follow the peak up; a fall of the prominence confirms it.
+                if(guarded>fsr->candidate) {
+                    fsr->candidate=guarded;
+                    fsr->candidate_time=stamp;
+                }
+                if((uint32_t)(stamp-fsr->candidate_time)>FSR_PEAK_MAX_DELAY_MS) {
+                    fsr->seeking_peak=0;          // too old to report: start over
+                    fsr->trough=guarded;
+                }
+                else if(fsr->candidate-guarded>=FSR_PEAK_PROMINENCE) {
+                    uint32_t distance=fsr->candidate_time-fsr->last_peak;
+                    if(!fsr->have_peak || distance>FSR_PEAK_MIN_INTERVAL_MS) {
+                        peak=1;peak_stamp=fsr->candidate_time;peak_value=fsr->candidate;
+                        if(fsr->have_peak && distance<15000U) {
+                            float instant=60000.0f/distance;
+                            fsr->bpm=fsr->bpm<0 ? instant : .7f*fsr->bpm+.3f*instant;
+                        }
+                        fsr->last_peak=peak_stamp;fsr->have_peak=1;
                     }
-                    fsr->last_peak=peak_stamp;fsr->have_peak=1;
+                    fsr->seeking_peak=0;
+                    fsr->trough=guarded;
                 }
             }
         }
