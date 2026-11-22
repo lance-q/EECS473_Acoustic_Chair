@@ -206,10 +206,9 @@ of the temporary software-I2C scope test; swap those two wires when migrating.
 DMA transmission uses DMA1 Channel 2, request 3, and the I2C3 event/error interrupts.
 The desktop commands, DAC addresses, output-channel mapping, and PA1 LDAC stay the same.
 
-SCL/SDA use open-drain outputs with internal pull-ups enabled (`GPIO_PULLUP`).
-At the configured 400 kHz bus rate, use suitable external pull-ups and check the
-actual rise time; internal pull-ups alone may be too weak. Keep the DAC and MCU
-logic levels compatible. See the
+SCL/SDA use open-drain outputs with internal pull-ups disabled (`GPIO_NOPULL`).
+Provide suitable external pull-ups and check the actual rise time at the configured
+400 kHz bus rate. Keep the DAC and MCU logic levels compatible. See the
 [Microchip MCP4728 datasheet](https://ww1.microchip.com/downloads/aemDocuments/documents/OTH/ProductDocuments/DataSheets/22187E.pdf)
 for the electrical and pull-up requirements. The firmware drives LDAC through
 PA1; connect it as shown rather than leaving it floating.
