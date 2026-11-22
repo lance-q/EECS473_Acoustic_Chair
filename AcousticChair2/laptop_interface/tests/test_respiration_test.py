@@ -29,9 +29,18 @@ class RespirationTestWindowTests(unittest.TestCase):
                 self.assertIs(window.pages.currentWidget(), window.respiration)
                 self.assertEqual(window.pages.count(), 1)
                 self.assertEqual([[field.value() for field in row]
-                                  for row in window.respiration_fields], [[50, 20, 2000]] * 4)
+                                  for row in window.respiration_fields], [[50, 20]] * 4)
                 self.assertEqual([[slider.value() for slider in row]
-                                  for row in window.respiration_sliders], [[50, 20, 2000]] * 4)
+                                  for row in window.respiration_sliders], [[50, 20]] * 4)
+                self.assertEqual((window.respiration_rate.value(), window.respiration_inhale.value(),
+                                  window.respiration_pause.value(), window.respiration_width.value()),
+                                 (6.0, 40, 0, 1.5))
+                self.assertIn("Inhale 4.0 s", window.respiration_timing.text())
+                # Fractional rhythm controls stay in sync with their sliders.
+                window.respiration_rhythm_sliders[0].setValue(75)
+                self.assertAlmostEqual(window.respiration_rate.value(), 7.5)
+                window.respiration_rate.setValue(6.0)
+                self.assertEqual(window.respiration_rhythm_sliders[0].value(), 60)
                 window.respiration_sliders[0][1].setValue(35)
                 self.assertEqual(window.respiration_fields[0][1].value(), 35)
                 window.respiration_fields[0][1].setValue(20)
@@ -51,7 +60,7 @@ class RespirationTestWindowTests(unittest.TestCase):
 
                 buttons = {button.text(): button for button in window.respiration.findChildren(QPushButton)}
                 buttons["Start / Apply parameters"].click()
-                expected = b"RESP_START," + b",".join([b"50,20,2000"] * 4) + b"\n"
+                expected = b"RESP_START,4000,6000,0,150," + b",".join([b"50,20"] * 4) + b"\n"
                 self.assertTrue(pump_until(self.app, lambda: any(expected in item for item in device.writes)))
                 old_stop_count = sum(b"STOP_ALL\n" in item for item in device.writes)
                 buttons["Stop loop"].click()

@@ -93,18 +93,59 @@ void TransducerArray_StopAll(void);
 bool TransducerArray_IsPlaying(TransducerChannel channel);
 
 /**
- * @brief Play A-B-C-D-C-B repeatedly, returning to A, with independent playback settings.
- * @param configs Non-NULL array of RESPIRATION_ZONE_COUNT configurations, ordered A through D.
- *   Each duration includes the configured soft start and soft-stop tail and
- *   must exceed their combined duration.
- * @param cycles Number of complete sequences; zero repeats indefinitely.
- * @return HAL_OK when accepted, HAL_ERROR for invalid settings.
- * @note Nonblocking. Call Respiration_Poll from main. Updating an active loop
- * applies settings at the next zone boundary without resetting A-B-C-D-C-B order.
+ * @brief Change the sine amplitude of an output that is already playing.
+ * @param channel Zero-based output ID.
+ * @param amplitude New peak code, 0..TRANSDUCER_MAX_AMPLITUDE_CODE.
+ * @param ramp_ms Smoothstep transition length; 0 applies the value immediately.
+ * @return HAL_OK on success; HAL_ERROR if invalid or the output is not playing.
+ * @note Phase, frequency, duration and the DC-bias envelope are unchanged.
  */
-#define RESPIRATION_ZONE_COUNT 4U
-HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[RESPIRATION_ZONE_COUNT],
-                                    uint32_t cycles);
+HAL_StatusTypeDef TransducerArray_SetAmplitude(TransducerChannel channel,
+                                               uint16_t amplitude,
+                                               uint32_t ramp_ms);
+
+/**
+ * @brief Test helper: loop a continuous sine wave on channel A only.
+ * @param frequency_hz Sine frequency, 1..TRANSDUCER_MAX_FREQUENCY_HZ.
+ * @param amplitude Peak code, 0..TRANSDUCER_MAX_AMPLITUDE_CODE.
+ * @return HAL_OK if started; HAL_ERROR for invalid input or before Init.
+ * @note Plays until TransducerArray_Stop(TRANSDUCER_CHANNEL_A) or StopAll.
+ *   Other channels are not touched.
+ */
+HAL_StatusTypeDef TransducerArray_TestChannelA(uint32_t frequency_hz,
+                                               uint16_t amplitude);
+
+/* Respiration sweep: an intensity "spot" glides A -> D while inhaling, D -> A
+ * while exhaling, then rests on A during the pause. Each output's amplitude is a
+ * raised-cosine window of its distance from the spot, so neighbours overlap. */
+#define RESPIRATION_ZONE_COUNT       4U
+#define RESPIRATION_UPDATE_MS        20U    /* control rate: 50 Hz */
+#define RESPIRATION_FADE_IN_MS       1000U  /* whole-loop fade-in on start */
+#define RESPIRATION_MIN_PHASE_MS     200U
+#define RESPIRATION_MAX_PHASE_MS     60000U
+#define RESPIRATION_MIN_WIDTH_X100   50U
+#define RESPIRATION_MAX_WIDTH_X100   400U
+
+typedef struct
+{
+  uint32_t inhale_ms;   /* A -> D glide, MIN..MAX_PHASE_MS */
+  uint32_t exhale_ms;   /* D -> A glide, MIN..MAX_PHASE_MS */
+  uint32_t pause_ms;    /* rest on A, 0..MAX_PHASE_MS */
+  uint32_t width_x100;  /* window reach in zones x100; silent beyond it */
+  uint32_t frequency_hz[RESPIRATION_ZONE_COUNT];        /* ordered A..D */
+  uint16_t amplitude[RESPIRATION_ZONE_COUNT];           /* peak code at spot */
+} RespirationConfig;
+
+/**
+ * @brief Start, or update, the smooth A-D-A respiration sweep.
+ * @param config Non-NULL validated sweep settings.
+ * @param cycles Number of complete breaths; zero repeats indefinitely.
+ * @return HAL_OK when accepted, HAL_ERROR for invalid settings.
+ * @note Nonblocking; call Respiration_Poll from main. All RESPIRATION_ZONE_COUNT
+ * outputs stay on (DC bias) for the whole loop and only their sine amplitude
+ * changes. Updating an active loop keeps the current point in the breath.
+ */
+HAL_StatusTypeDef respiration_loop(const RespirationConfig *config, uint32_t cycles);
 
 void Respiration_Poll(void);
 void Respiration_Stop(void);

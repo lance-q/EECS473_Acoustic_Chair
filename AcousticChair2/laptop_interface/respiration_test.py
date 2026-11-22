@@ -17,10 +17,8 @@ class RespirationTestWindow(MainWindow):
         super().__init__(show_raw=True)
         self.setWindowTitle("Acoustic Chair · Respiration Loop Test")
         self.pages.setCurrentWidget(self.respiration)
-        for frequency, amplitude, duration in self.respiration_fields:
-            frequency.setValue(50)
-            amplitude.setValue(20)
-            duration.setValue(2000)
+        # The respiration page defaults (6 /min, 40 % inhale, 50 Hz, 20 %) are the
+        # test preset, so nothing needs to be overridden here.
 
         # Keep command feedback visible while the respiration tab is selected.
         layout = self.centralWidget().widget().layout()

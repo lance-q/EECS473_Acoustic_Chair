@@ -4,9 +4,11 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
     QComboBox, QPushButton, QCheckBox, QLabel,
-    QScrollArea, QSizePolicy, QTabWidget, QSpinBox, QSlider,
+    QScrollArea, QSizePolicy, QTabWidget, QSpinBox, QSlider, QDoubleSpinBox,
 )
-from .protocol import parse_device_info, parse_device_state, start_all
+from .protocol import (
+    parse_device_info, parse_device_state, start_all, breath_timing, respiration_start,
+)
 from .serial_comm import SerialWorker, available_ports
 from .transducer_control import ZonePanel
 from .sensing import SensingPanel
@@ -81,29 +83,47 @@ class MainWindow(QMainWindow):
         self.pages = QTabWidget()
         self.pages.addTab(self.controls, "Manual control")
         self.respiration = QWidget()
-        grid = QGridLayout(self.respiration)
-        grid.addWidget(QLabel("A -> B -> C -> D -> C -> B -> A; updates apply at next zone"), 0, 0, 1, 7)
-        # Each parameter is a slider plus an editable spin box, like the manual page.
-        # Preset: 50 Hz, 20 % amplitude, 2000 ms per zone.
+        respiration_layout = QVBoxLayout(self.respiration)
+        intro = QLabel("Smooth sweep: the strongest point glides A -> D while inhaling and "
+                       "D -> A while exhaling, so neighbouring zones overlap. "
+                       "Apply updates a running loop without restarting it.")
+        intro.setWordWrap(True)
+        respiration_layout.addWidget(intro)
+        # Rhythm: each control is a slider plus an editable spin box, like the manual page.
+        rhythm = QGridLayout()
+        self.respiration_rhythm_sliders = []
+        self.respiration_rate = self.add_respiration_control(
+            rhythm, 0, "Breathing rate (/min)", 2.0, 20.0, 6.0, 1)
+        self.respiration_inhale = self.add_respiration_control(
+            rhythm, 1, "Inhale share of breath (%)", 20, 80, 40, 0)
+        self.respiration_pause = self.add_respiration_control(
+            rhythm, 2, "Pause after exhale (% of cycle)", 0, 50, 0, 0)
+        self.respiration_width = self.add_respiration_control(
+            rhythm, 3, "Overlap width (zones)", 0.5, 4.0, 1.5, 1)
+        respiration_layout.addLayout(rhythm)
+        self.respiration_timing = QLabel()
+        respiration_layout.addWidget(self.respiration_timing)
+        for control in (self.respiration_rate, self.respiration_inhale,
+                        self.respiration_pause):
+            control.valueChanged.connect(self.update_respiration_timing)
+        # Per zone: peak frequency and amplitude when the sweep is centred on it.
+        # Preset: 50 Hz, 20 % amplitude.
+        grid = QGridLayout()
         self.respiration_fields = []
         self.respiration_sliders = []
-        grid.addWidget(QLabel("Zone"), 1, 0)
-        for index, label in enumerate(("Frequency (Hz)", "Amplitude (%)", "Duration (ms)")):
-            grid.addWidget(QLabel(label), 1, 1 + 2 * index, 1, 2)
-        presets = ((frequency_min, frequency_max, min(max(50, frequency_min), frequency_max), 1),
-                   (0, 100, 20, 1),
-                   (101, 600000, 2000, 100))
-        for row, name in enumerate("ABCD", 2):
+        grid.addWidget(QLabel("Zone"), 0, 0)
+        for index, label in enumerate(("Frequency (Hz)", "Peak amplitude (%)")):
+            grid.addWidget(QLabel(label), 0, 1 + 2 * index, 1, 2)
+        presets = ((frequency_min, frequency_max, min(max(50, frequency_min), frequency_max)),
+                   (0, 100, 20))
+        for row, name in enumerate("ABCD", 1):
             grid.addWidget(QLabel(name), row, 0)
             fields, sliders = [], []
-            for index, (low, high, value, step) in enumerate(presets):
+            for index, (low, high, value) in enumerate(presets):
                 slider = QSlider(Qt.Orientation.Horizontal)
                 slider.setRange(low, high)
-                slider.setSingleStep(step)
-                slider.setPageStep(step * 10)
                 field = QSpinBox()
                 field.setRange(low, high)
-                field.setSingleStep(step)
                 slider.valueChanged.connect(field.setValue)
                 field.valueChanged.connect(slider.setValue)
                 field.setValue(value)
@@ -113,12 +133,16 @@ class MainWindow(QMainWindow):
                 sliders.append(slider)
             self.respiration_fields.append(fields)
             self.respiration_sliders.append(sliders)
+        respiration_layout.addLayout(grid)
+        respiration_buttons = QHBoxLayout()
         start = QPushButton("Start / Apply parameters")
         start.clicked.connect(self.start_respiration)
-        grid.addWidget(start, 7, 1, 1, 3)
         stop = QPushButton("Stop loop")
         stop.clicked.connect(lambda: self.send_commands(["STOP_ALL"]))
-        grid.addWidget(stop, 7, 4, 1, 3)
+        respiration_buttons.addWidget(start)
+        respiration_buttons.addWidget(stop)
+        respiration_layout.addLayout(respiration_buttons)
+        self.update_respiration_timing()
         self.pages.addTab(self.respiration, "Respiration loop")
         layout.addWidget(self.pages)
         self.sensing = SensingPanel(self, show_raw=show_raw)
@@ -226,10 +250,54 @@ class MainWindow(QMainWindow):
                 fields[0].setMaximum(maximum)
                 sliders[0].setMaximum(maximum)
 
+    def add_respiration_control(self, layout, row, label, low, high, value, decimals):
+        """Slider plus editable spin box; decimals > 0 uses a fractional spin box."""
+        scale = 10 ** decimals
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(round(low * scale), round(high * scale))
+        if decimals:
+            spin = QDoubleSpinBox()
+            spin.setDecimals(decimals)
+            spin.setSingleStep(1 / scale)
+            slider.valueChanged.connect(lambda v: spin.setValue(v / scale))
+        else:
+            spin = QSpinBox()
+            slider.valueChanged.connect(spin.setValue)
+        spin.setRange(low, high)
+        spin.valueChanged.connect(lambda v: slider.setValue(round(v * scale)))
+        spin.setValue(value)
+        layout.addWidget(QLabel(label), row, 0)
+        layout.addWidget(slider, row, 1)
+        layout.addWidget(spin, row, 2)
+        self.respiration_rhythm_sliders.append(slider)
+        return spin
+
+    def respiration_breath_timing(self):
+        return breath_timing(self.respiration_rate.value(), self.respiration_inhale.value(),
+                             self.respiration_pause.value())
+
+    def update_respiration_timing(self):
+        try:
+            timing = self.respiration_breath_timing()
+        except ValueError as exc:
+            self.respiration_timing.setText(str(exc))
+            return
+        self.respiration_timing.setText(
+            f"Inhale {timing.inhale_ms / 1000:.1f} s · Exhale {timing.exhale_ms / 1000:.1f} s"
+            f" · Pause {timing.pause_ms / 1000:.1f} s · Cycle {timing.period_ms / 1000:.1f} s")
+
     def start_respiration(self):
+        try:
+            command = respiration_start(
+                self.respiration_breath_timing(), self.respiration_width.value(),
+                [(frequency.value(), amplitude.value())
+                 for frequency, amplitude in self.respiration_fields])
+        except ValueError as exc:
+            self.command_status.setText(f"Respiration settings not sent: {exc}")
+            return
         for zone in self.zones:
             zone.cancel_pending_settings()
-        self.send_commands(["RESP_START," + ",".join(str(f.value()) for row in self.respiration_fields for f in row)])
+        self.send_commands([command])
 
     def toggle_connection(self):
         if self.worker is not None or self.online:

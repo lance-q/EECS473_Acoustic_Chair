@@ -35,6 +35,10 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* Set to 1 to loop a test sine on channel A right after init, 0 to disable. */
+#define TEST_CHANNEL_A_ENABLE        1
+#define TEST_CHANNEL_A_FREQUENCY_HZ  100U
+#define TEST_CHANNEL_A_AMPLITUDE     TRANSDUCER_DEFAULT_AMPLITUDE
 
 /* USER CODE END PD */
 
@@ -137,6 +141,13 @@ int main(void)
 
   FSR_Init(&hadc1);
   /* Initialization leaves every output OFF. Only laptop commands start playback. */
+#if TEST_CHANNEL_A_ENABLE
+  if (TransducerArray_TestChannelA(TEST_CHANNEL_A_FREQUENCY_HZ,
+                                   TEST_CHANNEL_A_AMPLITUDE) != HAL_OK)
+  {
+    Error_Handler();
+  }
+#endif
   LaptopSerial_Init();
   /* USER CODE END 2 */
 

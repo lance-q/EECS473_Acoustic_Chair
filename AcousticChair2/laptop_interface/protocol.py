@@ -118,6 +118,54 @@ def start_all(zones: list[int]) -> str:
     return "START_ALL," + ",".join(map(str, zones))
 
 
+# Smooth respiration sweep (see respiration_loop in hw/src/transducer_array.c).
+RESPIRATION_ZONES = 4
+RESPIRATION_MIN_PHASE_MS = 200
+RESPIRATION_MAX_PHASE_MS = 60000
+RESPIRATION_MIN_WIDTH_X100 = 50
+RESPIRATION_MAX_WIDTH_X100 = 400
+
+
+@dataclass(frozen=True)
+class BreathTiming:
+    inhale_ms: int
+    exhale_ms: int
+    pause_ms: int
+
+    @property
+    def period_ms(self) -> int:
+        return self.inhale_ms + self.exhale_ms + self.pause_ms
+
+
+def breath_timing(rate_per_min: float, inhale_percent: float,
+                  pause_percent: float) -> BreathTiming:
+    """Split one breath. The pause is a share of the whole breath; inhale is a
+    share of the remaining moving time (inhale + exhale)."""
+    if rate_per_min <= 0 or not 0 < inhale_percent < 100 or not 0 <= pause_percent < 100:
+        raise ValueError("Invalid breathing rate or shares")
+    period = round(60000 / rate_per_min)
+    pause = round(period * pause_percent / 100)
+    inhale = round((period - pause) * inhale_percent / 100)
+    exhale = period - pause - inhale
+    if (min(inhale, exhale) < RESPIRATION_MIN_PHASE_MS
+            or max(inhale, exhale, pause) > RESPIRATION_MAX_PHASE_MS):
+        raise ValueError("Inhale and exhale must each last 0.2-60 s")
+    return BreathTiming(inhale, exhale, pause)
+
+
+def respiration_start(timing: BreathTiming, width_zones: float,
+                      zones: list[tuple[int, int]]) -> str:
+    """RESP_START,inhale_ms,exhale_ms,pause_ms,width_x100,<freq,amp%> for A-D."""
+    width = round(width_zones * 100)
+    if (len(zones) != RESPIRATION_ZONES
+            or not RESPIRATION_MIN_WIDTH_X100 <= width <= RESPIRATION_MAX_WIDTH_X100
+            or any(frequency <= 0 or not 0 <= amplitude <= 100 for frequency, amplitude in zones)):
+        raise ValueError("Invalid respiration sweep settings")
+    values = (timing.inhale_ms, timing.exhale_ms, timing.pause_ms, width,
+              *(int(value) for zone in zones for value in zone))
+    return "RESP_START," + ",".join(map(str, values))
+
+
 def parse_fsr(line):
     """Use the same twelve-field validation as the standalone receiver."""
     row = tuple(map(int, line.strip().split(",")))

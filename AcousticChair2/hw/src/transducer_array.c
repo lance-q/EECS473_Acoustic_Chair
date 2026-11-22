@@ -2,6 +2,8 @@
 
 #include "mcp4728.h"
 
+#include <math.h>
+
 #define TRANSDUCER_CHANNEL_MASK_ALL (UINT32_MAX >> (32U - TRANSDUCER_COUNT))
 #define SINE_TABLE_BITS             6U
 #define SINE_TABLE_SIZE             (1U << SINE_TABLE_BITS)
@@ -472,60 +474,210 @@ bool TransducerArray_IsPlaying(TransducerChannel channel)
   return channels[channel].active;
 }
 
-/**
- * @brief Run repeating A-B-C-D-C-B playback (returning to A) using the existing soft gain envelope.
- * @note Validate all four settings before changing outputs. Playback duration
- *   includes attack in the driver; reserve the release time from each total.
- */
-static TransducerPlayConfig respiration_configs[RESPIRATION_ZONE_COUNT];
-static bool respiration_active;
-static uint32_t respiration_cycles, respiration_completed, respiration_zone, respiration_deadline;
-HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[RESPIRATION_ZONE_COUNT],
-                                   uint32_t cycles)
+/* See transducer_array.h for purpose, arguments, and return value. */
+HAL_StatusTypeDef TransducerArray_SetAmplitude(TransducerChannel channel,
+                                               uint16_t amplitude,
+                                               uint32_t ramp_ms)
 {
-  if (!initialized || configs == NULL ||
-      TRANSDUCER_CHANNEL_COUNT < RESPIRATION_ZONE_COUNT) return HAL_ERROR;
-  for (uint32_t i = 0; i < RESPIRATION_ZONE_COUNT; i++)
-    if (!TransducerArray_ConfigIsValid(&configs[i]) ||
-        configs[i].duration_ms <= TRANSDUCER_SOFT_START_MS + TRANSDUCER_SOFT_STOP_MS ||
-        configs[i].duration_ms > 600000U) return HAL_ERROR;
-  for (uint32_t i = 0; i < RESPIRATION_ZONE_COUNT; i++) respiration_configs[i] = configs[i];
-  if (respiration_active) return HAL_OK;
+  uint32_t interrupt_state;
+
+  if (!initialized || (channel >= TRANSDUCER_CHANNEL_COUNT) ||
+      (amplitude > TRANSDUCER_MAX_AMPLITUDE_CODE)) return HAL_ERROR;
+
+  interrupt_state = __get_PRIMASK();
+  __disable_irq();
+  if (!channels[channel].active)
+  {
+    if (interrupt_state == 0U) __enable_irq();
+    return HAL_ERROR;
+  }
+  /* Start from the value being rendered now, so retargeting never jumps. */
+  channels[channel].amplitude_start = channels[channel].current_amplitude;
+  channels[channel].amplitude = amplitude;
+  channels[channel].amplitude_elapsed = 0U;
+  channels[channel].amplitude_intervals = TransducerArray_DurationToSamples(ramp_ms);
+  channels[channel].ramp_intervals = 0U;
+  if (interrupt_state == 0U) __enable_irq();
+  return HAL_OK;
+}
+
+/* See transducer_array.h for purpose, arguments, and return value. */
+HAL_StatusTypeDef TransducerArray_TestChannelA(uint32_t frequency_hz,
+                                               uint16_t amplitude)
+{
+  return TransducerArray_PlayWithAmplitude(TRANSDUCER_CHANNEL_A,
+                                           frequency_hz,
+                                           TRANSDUCER_DURATION_CONTINUOUS,
+                                           amplitude);
+}
+
+/* ---- Smooth respiration sweep ------------------------------------------ */
+
+#define RESPIRATION_PI 3.14159265f
+
+static RespirationConfig respiration_config;
+static uint32_t respiration_loaded_hz[RESPIRATION_ZONE_COUNT];
+static bool respiration_active;
+static uint32_t respiration_cycles, respiration_completed;
+/* Position inside the current breath, and time since start for the fade-in. */
+static uint32_t respiration_position_ms, respiration_running_ms, respiration_last_tick;
+
+static uint32_t Respiration_PeriodMs(const RespirationConfig *config)
+{
+  return config->inhale_ms + config->exhale_ms + config->pause_ms;
+}
+
+static bool Respiration_ConfigIsValid(const RespirationConfig *config)
+{
+  if ((config == NULL) ||
+      (config->inhale_ms < RESPIRATION_MIN_PHASE_MS) ||
+      (config->inhale_ms > RESPIRATION_MAX_PHASE_MS) ||
+      (config->exhale_ms < RESPIRATION_MIN_PHASE_MS) ||
+      (config->exhale_ms > RESPIRATION_MAX_PHASE_MS) ||
+      (config->pause_ms > RESPIRATION_MAX_PHASE_MS) ||
+      (config->width_x100 < RESPIRATION_MIN_WIDTH_X100) ||
+      (config->width_x100 > RESPIRATION_MAX_WIDTH_X100)) return false;
+  for (uint32_t i = 0U; i < RESPIRATION_ZONE_COUNT; i++)
+  {
+    if ((config->frequency_hz[i] == 0U) ||
+        (config->frequency_hz[i] > TRANSDUCER_MAX_FREQUENCY_HZ) ||
+        (config->amplitude[i] > TRANSDUCER_MAX_AMPLITUDE_CODE)) return false;
+  }
+  return true;
+}
+
+/**
+ * @brief Spot position for a time inside the breath: 0 = A ... ZONE_COUNT-1 = D.
+ * @note Cosine easing makes the spot linger at A and D and move fastest midway.
+ */
+static float Respiration_SpotPosition(uint32_t t_ms)
+{
+  const RespirationConfig *c = &respiration_config;
+  const float half_span = 0.5f * (float)(RESPIRATION_ZONE_COUNT - 1U);
+
+  if (t_ms < c->inhale_ms)
+    return half_span * (1.0f - cosf(RESPIRATION_PI * (float)t_ms / (float)c->inhale_ms));
+  t_ms -= c->inhale_ms;
+  if (t_ms < c->exhale_ms)
+    return half_span * (1.0f + cosf(RESPIRATION_PI * (float)t_ms / (float)c->exhale_ms));
+  return 0.0f; /* pause: rest on A */
+}
+
+/* Retarget every output from the current spot position. */
+static HAL_StatusTypeDef Respiration_Apply(void)
+{
+  float spot = Respiration_SpotPosition(respiration_position_ms);
+  float width = (float)respiration_config.width_x100 / 100.0f;
+  float level = 1.0f;
+
+  if (respiration_running_ms < RESPIRATION_FADE_IN_MS)
+  {
+    /* Same smoothstep shape as the driver envelopes. */
+    float x = (float)respiration_running_ms / (float)RESPIRATION_FADE_IN_MS;
+    level = x * x * (3.0f - 2.0f * x);
+  }
+  for (uint32_t i = 0U; i < RESPIRATION_ZONE_COUNT; i++)
+  {
+    float distance = fabsf(spot - (float)i);
+    float weight = (distance < width) ?
+        0.5f * (1.0f + cosf(RESPIRATION_PI * distance / width)) : 0.0f;
+    uint16_t amplitude = (uint16_t)(level * weight *
+                                    (float)respiration_config.amplitude[i] + 0.5f);
+    if (TransducerArray_SetAmplitude(i, amplitude, RESPIRATION_UPDATE_MS) != HAL_OK)
+      return HAL_ERROR;
+  }
+  return HAL_OK;
+}
+
+/* See transducer_array.h for purpose, arguments, and return value. */
+HAL_StatusTypeDef respiration_loop(const RespirationConfig *config, uint32_t cycles)
+{
+  if (!initialized || (TRANSDUCER_CHANNEL_COUNT < RESPIRATION_ZONE_COUNT) ||
+      !Respiration_ConfigIsValid(config)) return HAL_ERROR;
+
+  if (respiration_active)
+  {
+    /* Keep the same fraction of the breath so a new rate does not jump. */
+    uint32_t old_period = Respiration_PeriodMs(&respiration_config);
+    uint32_t new_period = Respiration_PeriodMs(config);
+    respiration_position_ms = (uint32_t)(((uint64_t)respiration_position_ms * new_period) /
+                                         old_period);
+    if (respiration_position_ms >= new_period) respiration_position_ms = 0U;
+    respiration_config = *config;
+    for (uint32_t i = 0U; i < RESPIRATION_ZONE_COUNT; i++)
+    {
+      if (config->frequency_hz[i] == respiration_loaded_hz[i]) continue;
+      /* A running output keeps its phase; amplitude is retargeted by Apply. */
+      if (TransducerArray_PlayWithAmplitude(i, config->frequency_hz[i],
+                                            TRANSDUCER_DURATION_CONTINUOUS,
+                                            channels[i].current_amplitude) != HAL_OK)
+      {
+        Respiration_Stop();
+        return HAL_ERROR;
+      }
+      respiration_loaded_hz[i] = config->frequency_hz[i];
+    }
+    if (Respiration_Apply() != HAL_OK)
+    {
+      Respiration_Stop();
+      return HAL_ERROR;
+    }
+    return HAL_OK;
+  }
+
+  /* Release any manual playback, then bring every output up at zero sine
+   * amplitude: only the DC bias fades in here, the sweep fades in afterwards. */
   TransducerArray_StopAll();
+  respiration_config = *config;
+  for (uint32_t i = 0U; i < RESPIRATION_ZONE_COUNT; i++)
+  {
+    if (TransducerArray_PlayWithAmplitude(i, config->frequency_hz[i],
+                                          TRANSDUCER_DURATION_CONTINUOUS, 0U) != HAL_OK)
+    {
+      TransducerArray_StopAll();
+      return HAL_ERROR;
+    }
+    respiration_loaded_hz[i] = config->frequency_hz[i];
+  }
   respiration_cycles = cycles;
-  respiration_completed = respiration_zone = 0;
-  respiration_deadline = HAL_GetTick() + TRANSDUCER_SOFT_STOP_MS + 1U;
+  respiration_completed = 0U;
+  respiration_position_ms = 0U;
+  respiration_running_ms = 0U;
+  respiration_last_tick = HAL_GetTick();
   respiration_active = true;
   return HAL_OK;
 }
+
 void Respiration_Stop(void)
 {
   respiration_active = false;
   TransducerArray_StopAll();
 }
+
 void Respiration_Poll(void)
 {
-  /* A is shared between successive round trips: A-B-C-D-C-B-A-B-C-D-C-B-A. */
-  static const uint32_t sequence[] = {0U, 1U, 2U, 3U, 2U, 1U, 0U};
-  static const uint32_t sequence_length = sizeof(sequence) / sizeof(sequence[0]);
-  if (!respiration_active || (int32_t)(HAL_GetTick() - respiration_deadline) < 0) return;
-  if (respiration_zone == sequence_length) {
-    /* The final A has finished. Share it with the next round trip. */
-    respiration_zone = 1;
-    if (respiration_cycles && ++respiration_completed >= respiration_cycles) {
+  uint32_t now, elapsed, period;
+
+  if (!respiration_active) return;
+  now = HAL_GetTick();
+  elapsed = now - respiration_last_tick;
+  if (elapsed < RESPIRATION_UPDATE_MS) return;
+  respiration_last_tick = now;
+
+  /* Advance by real elapsed time so a late poll catches up instead of drifting. */
+  if (respiration_running_ms < RESPIRATION_FADE_IN_MS) respiration_running_ms += elapsed;
+  period = Respiration_PeriodMs(&respiration_config);
+  respiration_position_ms += elapsed;
+  while (respiration_position_ms >= period)
+  {
+    respiration_position_ms -= period;
+    if (respiration_cycles && (++respiration_completed >= respiration_cycles))
+    {
       Respiration_Stop();
       return;
     }
   }
-  uint32_t channel = sequence[respiration_zone];
-  TransducerPlayConfig *config = &respiration_configs[channel];
-  if (TransducerArray_PlayWithAmplitude(channel, config->frequency_hz,
-      config->duration_ms - TRANSDUCER_SOFT_STOP_MS, config->amplitude) != HAL_OK) {
-    Respiration_Stop();
-    return;
-  }
-  respiration_deadline = HAL_GetTick() + config->duration_ms + 1U;
-  respiration_zone++;
+  if (Respiration_Apply() != HAL_OK) Respiration_Stop();
 }
 
 
