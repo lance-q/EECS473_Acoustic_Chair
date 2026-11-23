@@ -2,7 +2,8 @@
 #include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
-extern UART_HandleTypeDef huart2;
+#include "usbd_cdc_if.h"
+//extern UART_HandleTypeDef huart2;
 //1112
 typedef struct {
     GPIO_TypeDef *dp, *cp, *ip, *ep;
@@ -156,55 +157,77 @@ static void consume(uint32_t i,float p,uint32_t now)
 }
 void AirControl_Update(void)
 {
-    uint32_t now=HAL_GetTick();
+    uint32_t now = HAL_GetTick();
+
     /* Service all valve deadlines before reading any converter. */
-    for(uint32_t i=0;i<AIR_CHANNELS;i++) {
-        Channel *s=&channels[i];
-        if(s->status.state==AIR_DEFLATE && (uint32_t)(now-s->since)>=DEFLATE_PULSE_MS) settle(i,now);
-        if(s->status.state==AIR_SETTLE && (uint32_t)(now-s->since)>=PRESSURE_SETTLE_MS) s->status.state=AIR_MEASURE;
-        if(!s->status.fault && (uint32_t)(now-s->last_read)>=SENSOR_TIMEOUT_MS) {
-            settle(i,now);s->status.fault=1;
+    for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+        Channel *s = &channels[i];
+        if (s->status.state == AIR_DEFLATE && (uint32_t)(now - s->since) >= DEFLATE_PULSE_MS) settle(i, now);
+        if (s->status.state == AIR_SETTLE && (uint32_t)(now - s->since) >= PRESSURE_SETTLE_MS) s->status.state = AIR_MEASURE;
+        if (!s->status.fault && (uint32_t)(now - s->last_read) >= SENSOR_TIMEOUT_MS) {
+            settle(i, now);
+            s->status.fault = 1;
         }
     }
-    for(uint32_t i=0;i<AIR_CHANNELS;i++) {
-        Channel *s=&channels[i];int32_t raw;
-        if(!read_ready(i,&raw))continue;
-        now=HAL_GetTick();s->last_read=now;
+
+    for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+        Channel *s = &channels[i];
+        int32_t raw;
+        if (!read_ready(i, &raw)) continue;
+        now = HAL_GetTick();
+        s->last_read = now;
+
         /* Reject obvious stuck-low and saturated converter words. */
-        if(raw==0 || raw==-1 || raw==8388607 || raw==-8388608) {
-            settle(i,now);s->status.fault=1;continue;
+        if (raw == 0 || raw == -1 || raw == 8388607 || raw == -8388608) {
+            settle(i, now);
+            s->status.fault = 1;
+            continue;
         }
-        s->status.raw_adc=raw;
-        s->status.pressure_kpa=(raw-pins[i].offset)/(pins[i].scale*1000.0f);
-        if(s->status.fault) {s->status.fault=0;settle(i,now);continue;}
-        consume(i,s->status.pressure_kpa,now);
+
+        s->status.raw_adc = raw;
+        s->status.pressure_kpa = (raw - pins[i].offset) / (pins[i].scale * 1000.0f);
+        if (s->status.fault) {
+            s->status.fault = 0;
+            settle(i, now);
+            continue;
+        }
+        consume(i, s->status.pressure_kpa, now);
     }
-    /* Log all channels on one line once per second. */
-    static uint32_t last_log=0;
-    if((uint32_t)(HAL_GetTick()-last_log)>=1000U) {
-        last_log=HAL_GetTick();
-        char msg[256];
-        unsigned used=0;
-        for(uint32_t i=0;i<AIR_CHANNELS;i++) {
-            AirStatus *p=&channels[i].status;
-            int32_t milli=(int32_t)(p->pressure_kpa*1000.0f);
-            uint32_t mag=(uint32_t)(milli<0 ? -milli : milli);
+
+    /* Log all channels on one line once per second over USB CDC. */
+    static uint32_t last_log = 0;
+    if ((uint32_t)(HAL_GetTick() - last_log) >= 1000U) {
+        static char msg[256];
+        unsigned used = 0;
+        for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+            AirStatus *p = &channels[i].status;
+            int32_t milli = (int32_t)(p->pressure_kpa * 1000.0f);
+            uint32_t mag = (uint32_t)(milli < 0 ? -milli : milli);
+
             /* Report commanded GPIO output levels, not the phase variable. */
-            bool in=(pins[i].ip->ODR & pins[i].in)!=0;
-            bool ex=(pins[i].ep->ODR & pins[i].ex)!=0;
-            const char *state=p->fault ? "FAULT" :
+            bool in = (pins[i].ip->ODR & pins[i].in) != 0;
+            bool ex = (pins[i].ep->ODR & pins[i].ex) != 0;
+            const char *state = p->fault ? "FAULT" :
                 (in ? "INFLATE" : (ex ? "DEFLATE" : "CLOSED"));
-            int n=snprintf(msg+used,sizeof(msg)-used,
+
+            int n = snprintf(msg + used, sizeof(msg) - used,
                 "%sSensor%lu: %s%lu.%03lu kPa %s",
-                i ? " | " : "",(unsigned long)(i+1),milli<0 ? "-" : "",
-                (unsigned long)(mag/1000U),(unsigned long)(mag%1000U),state);
-            if(n<0 || (unsigned)n>=sizeof(msg)-used)return;
-            used+=(unsigned)n;
+                i ? " | " : "",
+                (unsigned long)(i + 1),
+                milli < 0 ? "-" : "",
+                (unsigned long)(mag / 1000U),
+                (unsigned long)(mag % 1000U),
+                state);
+            if (n < 0 || (unsigned)n >= sizeof(msg) - used) return;
+            used += (unsigned)n;
         }
-        if(used+2U<sizeof(msg)) {
-            msg[used++]='\r';msg[used++]='\n';
-            /* At 115200 baud, a typical line takes about 10 ms. */
-            HAL_UART_Transmit(&huart2,(uint8_t*)msg,(uint16_t)used,25U);
+
+        if (used + 2U < sizeof(msg)) {
+            msg[used++] = '\r';
+            msg[used++] = '\n';
+            if (CDC_Transmit_FS((uint8_t *)msg, (uint16_t)used) != USBD_BUSY) {
+                last_log = HAL_GetTick();
+            }
         }
     }
 }

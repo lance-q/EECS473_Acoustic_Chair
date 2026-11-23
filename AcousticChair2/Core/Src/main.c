@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -95,13 +96,14 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_USART2_UART_Init();
+  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
   AirSensor_Init();
   AirControl_Init();
   /* USER CODE END 2 */
 
   /* Initialize leds */
-  /* PB3 is the second deflate output; do not initialize the LED. */
+  BSP_LED_Init(LED_GREEN);
 
   /* USER CODE BEGIN BSP */
   // air_pressure_sensor test code
@@ -114,13 +116,6 @@ int main(void)
   while (1)
   {
 
-    if (is_left_snoring) {
-        AirControl_TriggerChannel(0); 
-    }
-    
-    if (is_right_snoring) {
-        AirControl_TriggerChannel(1); 
-    }
     
     AirControl_Update();
     
@@ -312,4 +307,3 @@ void assert_failed(uint8_t *file, uint32_t line)
   /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
-
