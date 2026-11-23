@@ -22,8 +22,11 @@ static bool discard_line;
 void LaptopSerial_Init(void)
 {
   __HAL_RCC_USART2_CLK_ENABLE();
+  /* Preserve the CubeMX pin swap through the peripheral reset below. */
+  const uint32_t pin_swap = READ_BIT(USART2->CR2, USART_CR2_SWAP);
   __HAL_RCC_USART2_FORCE_RESET();
   __HAL_RCC_USART2_RELEASE_RESET();
+  SET_BIT(USART2->CR2, pin_swap);
   CLEAR_BIT(RCC->CCIPR, RCC_CCIPR_USART2SEL); /* USART clock = APB1 clock. */
   USART2->BRR = (HAL_RCC_GetPCLK1Freq() + LAPTOP_BAUD_RATE / 2U) / LAPTOP_BAUD_RATE;
   LaptopCommands_Init();

@@ -3,7 +3,7 @@
 
 /* TODO: Change only this macro when changing the number of independently
  * driven outputs. Rebuild after changing it. Each MCP4728 provides four outputs;
- * additional chips must be wired to I2C3 (A6=SCL, D12=SDA) at addresses
+ * additional chips must be wired to I2C1 (PA9=SCL, PA10=SDA) at addresses
  * 0x61, 0x62, ... 0x67.
  * All chips share the LDAC signal. The first chip remains at 0x60. */
 #ifndef TRANSDUCER_COUNT

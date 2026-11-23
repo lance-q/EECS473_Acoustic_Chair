@@ -84,7 +84,7 @@ static void CaptureChannel(unsigned channel, FSR_Sample *sample)
     FSR_State *fsr = &sensors[channel];
     ADC_ChannelConfTypeDef config={0};
 
-    config.Channel=channel==0 ? ADC_CHANNEL_5 : ADC_CHANNEL_9; // PA0 & PA4
+    config.Channel=channel==0 ? ADC_CHANNEL_12 : ADC_CHANNEL_16; // PA7 (FSR_L) & PB1 (FSR_R, rework wire from PA8)
     config.Rank=ADC_REGULAR_RANK_1;
     config.SamplingTime=ADC_SAMPLETIME_247CYCLES_5;
     config.SingleDiff=ADC_SINGLE_ENDED;

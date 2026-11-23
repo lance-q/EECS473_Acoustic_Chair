@@ -7,9 +7,9 @@
  * @par Arguments
  * None.
  * @return None (void).
- * @note Call once after GPIO and clock initialization, before polling.
+ * @note Call once after CubeMX initializes USART2, before polling.
  * @note Uses LAPTOP_BAUD_RATE, 8 data bits, no parity, one stop bit, and no flow control.
- * @note Enables receive interrupts on PA15 RX / PA2 TX; playback is not started.
+ * @note Preserves the configured TX/RX swap. The transducer PCB uses PA2 RX / PA3 TX.
  */
 void LaptopSerial_Init(void);
 

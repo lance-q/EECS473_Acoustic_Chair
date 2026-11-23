@@ -10,3 +10,4 @@ AcousticChair2/laptop_interface/__pycache__/
 outputs/
 *.json
 *.csv
+Claude outputs/
