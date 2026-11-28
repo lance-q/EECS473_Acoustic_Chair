@@ -59,24 +59,22 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define HX710_DATA_Pin GPIO_PIN_0
-#define HX710_DATA_GPIO_Port GPIOA
-#define HX710_CLK_Pin GPIO_PIN_1
-#define HX710_CLK_GPIO_Port GPIOA
-#define HX710_DATA_2_Pin GPIO_PIN_3
-#define HX710_DATA_2_GPIO_Port GPIOA
-#define HX710_CLK_2_Pin GPIO_PIN_4
-#define HX710_CLK_2_GPIO_Port GPIOA
-#define VALVE_CTRL_Pin GPIO_PIN_5
+#define VALVE_CTRL_Pin GPIO_PIN_0
 #define VALVE_CTRL_GPIO_Port GPIOA
-#define DEFLATE_VALVE_CTRL_Pin GPIO_PIN_6
+#define DEFLATE_VALVE_CTRL_Pin GPIO_PIN_1
 #define DEFLATE_VALVE_CTRL_GPIO_Port GPIOA
-#define VALVE_2_CTRL_Pin GPIO_PIN_7
-#define VALVE_2_CTRL_GPIO_Port GPIOA
-#define HX710_DATA_3_Pin GPIO_PIN_0
-#define HX710_DATA_3_GPIO_Port GPIOB
-#define HX710_CLK_3_Pin GPIO_PIN_1
-#define HX710_CLK_3_GPIO_Port GPIOB
+#define HX710_DATA_3_Pin GPIO_PIN_4
+#define HX710_DATA_3_GPIO_Port GPIOA
+#define HX710_CLK_3_Pin GPIO_PIN_5
+#define HX710_CLK_3_GPIO_Port GPIOA
+#define HX710_DATA_2_Pin GPIO_PIN_6
+#define HX710_DATA_2_GPIO_Port GPIOA
+#define HX710_CLK_2_Pin GPIO_PIN_7
+#define HX710_CLK_2_GPIO_Port GPIOA
+#define HX710_DATA_Pin GPIO_PIN_0
+#define HX710_DATA_GPIO_Port GPIOB
+#define HX710_CLK_Pin GPIO_PIN_1
+#define HX710_CLK_GPIO_Port GPIOB
 #define SWDIO_Pin GPIO_PIN_13
 #define SWDIO_GPIO_Port GPIOA
 #define SWCLK_Pin GPIO_PIN_14
@@ -87,6 +85,8 @@ void Error_Handler(void);
 #define VALVE_3_CTRL_GPIO_Port GPIOB
 #define DEFLATE_VALVE_3_CTRL_Pin GPIO_PIN_5
 #define DEFLATE_VALVE_3_CTRL_GPIO_Port GPIOB
+#define VALVE_2_CTRL_Pin GPIO_PIN_7
+#define VALVE_2_CTRL_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 

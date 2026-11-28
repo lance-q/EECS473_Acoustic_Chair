@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "usb_device.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -27,8 +28,8 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include "microphone.h"
-#include "snore_detector.h"
+// #include "microphone.h"
+// #include "snore_detector.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -54,51 +55,11 @@ UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 
-// ---- Snore detection -> air control ----
-// Set once per second from the snore detector, read by the air logic below.
-// TODO: left/right localization is not implemented yet, so both flags are
-// set together whenever snoring is detected (both bladders are triggered).
-static bool is_left_snoring = false;
-static bool is_right_snoring = false;
-
-// ---- Microphone + snore detector ----
-// One SAI receiver for two microphones.
-static Microphone mic;
-
-// Mono (L+R)/2 PCM read from the microphone ring buffer per loop iteration.
-#define AUDIO_CHUNK_SAMPLES 256U
-static int16_t pcm_block[AUDIO_CHUNK_SAMPLES];
-
-// Snore score (0..1) at or above this is reported as SNORING.
-#define SNORE_THRESHOLD 0.80f
-
-// Snores come once per breath, so keep the bladder at the snore pressure
-// until no snore has been heard for this long.
-#define SNORE_RELEASE_MS 5000U
-static uint32_t last_snore_ms = 0;
-static bool snore_heard = false;
-
-// Per-second statistics, printed and cleared once per second.
-static int32_t peak_1s = 0;
-static uint32_t samples_1s = 0;
-static uint32_t predictions_1s = 0;
-static float max_score_1s = 0.0f;
-static uint32_t worst_feed_ms_1s = 0;
-static uint32_t ring_max_1s = 0;
-static uint32_t snore_errors_1s = 0;
-
-// Persistent state.
-static float last_score = 0.0f;
-static int last_snore_error = 0;
-static uint32_t last_dropped = 0;
-
-// UART print timer.
-static uint32_t last_print = 0;
-
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
+void PeriphCommonClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_SAI1_Init(void);
@@ -114,17 +75,6 @@ int __io_putchar(int ch) {
     return ch;
 }
 
-extern uint8_t _estack;
-extern uint8_t _Min_Stack_Size;
-extern void *_sbrk(ptrdiff_t incr);
-
-// Heap space never handed out by _sbrk (the heap high-water margin).
-static uint32_t heap_headroom_bytes(void)
-{
-    uint32_t top = (uint32_t)_sbrk(0);
-    uint32_t limit = (uint32_t)&_estack - (uint32_t)&_Min_Stack_Size;
-    return limit - top;
-}
 /* USER CODE END 0 */
 
 /**
@@ -150,6 +100,9 @@ int main(void)
   /* Configure the system clock */
   SystemClock_Config();
 
+  /* Configure the peripherals common clocks */
+  PeriphCommonClock_Config();
+
   /* USER CODE BEGIN SysInit */
 
   /* USER CODE END SysInit */
@@ -159,38 +112,12 @@ int main(void)
   MX_DMA_Init();
   MX_SAI1_Init();
   MX_USART2_UART_Init();
+  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
   AirSensor_Init();
   AirControl_Init();
 
-  // Route printf / ei_printf to USART2 without a heap-allocated buffer.
-  setvbuf(stdout, NULL, _IONBF, 0);
-
-  // Snore detector (Edge Impulse, 48 kHz model).
-  if (!snore_detector_init(48000U)) {
-      Error_Handler();
-  }
-
-  // Initialize microphone driver.
-  if (!microphone_init(&mic, &hsai_BlockA1)) {
-      Error_Handler();
-  }
-
-  // Feed the detector with (left + right) / 2.
-  if (!microphone_set_channel(&mic, MICROPHONE_MIX)) {
-      Error_Handler();
-  }
-
-  // Start stereo DMA recording; the DMA interrupt fills the mono ring buffer.
-  if (!microphone_start(&mic)) {
-      Error_Handler();
-  }
-
-  last_print = HAL_GetTick();
   /* USER CODE END 2 */
-
-  /* Initialize leds */
-  /* PB3 is the second deflate output; do not initialize the LED. */
 
   /* USER CODE BEGIN BSP */
   // air_pressure_sensor test code
@@ -204,121 +131,15 @@ int main(void)
   {
 
     // Snoring holds the bladder at 1.0 kPa; otherwise it returns to 0.9 kPa.
-    AirControl_SetSnoring(0, is_left_snoring);
-    AirControl_SetSnoring(1, is_right_snoring);
+    AirControl_SetSnoring(0, true);
+    AirControl_SetSnoring(1, true);
 
     AirControl_Update();
     
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    // ---- Microphone + snore detection ----
-    // Audio level in the ring before reading = how far behind the loop is.
-    uint32_t ring_level = microphone_ring_level(&mic);
-    if (ring_level > ring_max_1s) {
-        ring_max_1s = ring_level;
-    }
-
-    // Mono (L+R)/2 samples captured by the DMA interrupt.
-    size_t count = microphone_read_ring(&mic, pcm_block, AUDIO_CHUNK_SAMPLES);
-
-    // An audio gap breaks the sliding window: restart the detector.
-    uint32_t dropped = mic.ring_dropped_blocks;
-    if (dropped != last_dropped) {
-        last_dropped = dropped;
-        snore_detector_reset();
-    }
-
-    if (count > 0U) {
-        samples_1s += count;
-
-        for (size_t i = 0; i < count; i++) {
-            int32_t v = (int32_t)pcm_block[i];
-            if (v < 0) {
-                v = -v;
-            }
-            if (v > peak_1s) {
-                peak_1s = v;
-            }
-        }
-
-        // Blocks for MFE + CNN (~26 ms at 80 MHz) whenever a slice completes.
-        float score = 0.0f;
-        uint32_t t0 = HAL_GetTick();
-        SnoreStatus status = snore_detector_feed(pcm_block, count, &score);
-        uint32_t feed_ms = HAL_GetTick() - t0;
-
-        if (feed_ms > worst_feed_ms_1s) {
-            worst_feed_ms_1s = feed_ms;
-        }
-
-        if (status == SNORE_PREDICTION_READY) {
-            predictions_1s++;
-            last_score = score;
-            if (score > max_score_1s) {
-                max_score_1s = score;
-            }
-        } else if (status == SNORE_ERROR) {
-            snore_errors_1s++;
-            last_snore_error = snore_detector_last_error();
-            snore_detector_reset();
-        }
-    }
-
-    // Once per second: update the snoring flags and print mic status.
-    if (HAL_GetTick() - last_print >= 1000U) {
-
-        last_print = HAL_GetTick();
-
-        bool snoring = (predictions_1s > 0U && max_score_1s >= SNORE_THRESHOLD);
-
-        if (snoring) {
-            last_snore_ms = last_print;
-            snore_heard = true;
-        }
-        bool snore_active = snore_heard &&
-                            (last_print - last_snore_ms) < SNORE_RELEASE_MS;
-
-        // TODO: replace with left/right localization (louder side only).
-        is_left_snoring = snore_active;
-        is_right_snoring = snore_active;
-
-        char msg[200];
-
-        int n = snprintf(
-            msg,
-            sizeof(msg),
-            "%s score=%3d%% max=%3d%% pred=%lu peak=%ld "
-            "samples=%lu feed=%lums ring=%lu drop=%lu "
-            "err=%lu/%d sai=%08lX headroom=%lu\r\n",
-            snoring ? "SNORING " : "-       ",
-            (int)(last_score * 100.0f),
-            (int)(max_score_1s * 100.0f),
-            (unsigned long)predictions_1s,
-            (long)peak_1s,
-            (unsigned long)samples_1s,
-            (unsigned long)worst_feed_ms_1s,
-            (unsigned long)ring_max_1s,
-            (unsigned long)mic.ring_dropped_blocks,
-            (unsigned long)snore_errors_1s,
-            last_snore_error,
-            (unsigned long)mic.error_code,
-            (unsigned long)heap_headroom_bytes()
-        );
-
-        if (n > 0 && (size_t)n < sizeof(msg)) {
-            HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)n, 100U);
-        }
-
-        // Reset statistics for the next second.
-        peak_1s = 0;
-        samples_1s = 0U;
-        predictions_1s = 0U;
-        max_score_1s = 0.0f;
-        worst_feed_ms_1s = 0U;
-        ring_max_1s = 0U;
-        snore_errors_1s = 0U;
-    }
+    
   }
   /* USER CODE END 3 */
 }
@@ -368,6 +189,32 @@ void SystemClock_Config(void)
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
   if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief Peripherals Common Clock Configuration
+  * @retval None
+  */
+void PeriphCommonClock_Config(void)
+{
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+  /** Initializes the peripherals clock
+  */
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_SAI1|RCC_PERIPHCLK_USB;
+  PeriphClkInit.Sai1ClockSelection = RCC_SAI1CLKSOURCE_PLLSAI1;
+  PeriphClkInit.UsbClockSelection = RCC_USBCLKSOURCE_PLLSAI1;
+  PeriphClkInit.PLLSAI1.PLLSAI1Source = RCC_PLLSOURCE_MSI;
+  PeriphClkInit.PLLSAI1.PLLSAI1M = 1;
+  PeriphClkInit.PLLSAI1.PLLSAI1N = 24;
+  PeriphClkInit.PLLSAI1.PLLSAI1P = RCC_PLLP_DIV2;
+  PeriphClkInit.PLLSAI1.PLLSAI1Q = RCC_PLLQ_DIV2;
+  PeriphClkInit.PLLSAI1.PLLSAI1R = RCC_PLLR_DIV2;
+  PeriphClkInit.PLLSAI1.PLLSAI1ClockOut = RCC_PLLSAI1_SAI1CLK|RCC_PLLSAI1_48M2CLK;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
   }
@@ -490,40 +337,35 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, HX710_CLK_Pin|HX710_CLK_2_Pin|VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin
-                          |VALVE_2_CTRL_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin|HX710_CLK_3_Pin|HX710_CLK_2_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, HX710_CLK_3_Pin|DEFLATE_VALVE_2_CTRL_Pin|VALVE_3_CTRL_Pin|DEFLATE_VALVE_3_CTRL_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, HX710_CLK_Pin|DEFLATE_VALVE_2_CTRL_Pin|VALVE_3_CTRL_Pin|DEFLATE_VALVE_3_CTRL_Pin
+                          |VALVE_2_CTRL_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : HX710_DATA_Pin HX710_DATA_2_Pin */
-  GPIO_InitStruct.Pin = HX710_DATA_Pin|HX710_DATA_2_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : HX710_CLK_Pin */
-  GPIO_InitStruct.Pin = HX710_CLK_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  HAL_GPIO_Init(HX710_CLK_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pins : HX710_CLK_2_Pin VALVE_CTRL_Pin DEFLATE_VALVE_CTRL_Pin VALVE_2_CTRL_Pin */
-  GPIO_InitStruct.Pin = HX710_CLK_2_Pin|VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin|VALVE_2_CTRL_Pin;
+  /*Configure GPIO pins : VALVE_CTRL_Pin DEFLATE_VALVE_CTRL_Pin HX710_CLK_3_Pin HX710_CLK_2_Pin */
+  GPIO_InitStruct.Pin = VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin|HX710_CLK_3_Pin|HX710_CLK_2_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : HX710_DATA_3_Pin */
-  GPIO_InitStruct.Pin = HX710_DATA_3_Pin;
+  /*Configure GPIO pins : HX710_DATA_3_Pin HX710_DATA_2_Pin */
+  GPIO_InitStruct.Pin = HX710_DATA_3_Pin|HX710_DATA_2_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(HX710_DATA_3_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : HX710_CLK_3_Pin DEFLATE_VALVE_2_CTRL_Pin VALVE_3_CTRL_Pin DEFLATE_VALVE_3_CTRL_Pin */
-  GPIO_InitStruct.Pin = HX710_CLK_3_Pin|DEFLATE_VALVE_2_CTRL_Pin|VALVE_3_CTRL_Pin|DEFLATE_VALVE_3_CTRL_Pin;
+  /*Configure GPIO pin : HX710_DATA_Pin */
+  GPIO_InitStruct.Pin = HX710_DATA_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(HX710_DATA_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : HX710_CLK_Pin DEFLATE_VALVE_2_CTRL_Pin VALVE_3_CTRL_Pin DEFLATE_VALVE_3_CTRL_Pin
+                           VALVE_2_CTRL_Pin */
+  GPIO_InitStruct.Pin = HX710_CLK_Pin|DEFLATE_VALVE_2_CTRL_Pin|VALVE_3_CTRL_Pin|DEFLATE_VALVE_3_CTRL_Pin
+                          |VALVE_2_CTRL_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
