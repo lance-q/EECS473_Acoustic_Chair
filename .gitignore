@@ -3,3 +3,6 @@
 
 # Ignore VS Code settings
 .vscode/
+
+cal_cold_start.csv
+cal_temp_60min.csv
