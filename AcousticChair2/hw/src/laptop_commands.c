@@ -141,22 +141,18 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
   for (size_t i = 1U; i < count; i++)
     if (!ParseUnsigned(fields[i], &values[i - 1U])) return;
 
-  /* RESP_START,inhale_ms,exhale_ms,pause_ms,width_x100,<freq,amp%> x zones (A-D).
-   * Ranges are checked by respiration_loop; amp% is 0..100 of the default code. */
-  if ((count == 5U + 2U * RESPIRATION_ZONE_COUNT) && (strcmp(fields[0], "RESP_START") == 0))
+  /* RESP_START,<freq,amp%,ms> x RESPIRATION_ZONE_COUNT, ordered A-D.
+   * amp% is 0..100 of the default code; ms is the whole fade-in + fade-out. */
+  if ((count == 1U + 3U * RESPIRATION_ZONE_COUNT) && (strcmp(fields[0], "RESP_START") == 0))
   {
-    RespirationConfig config;
-    config.inhale_ms = values[0];
-    config.exhale_ms = values[1];
-    config.pause_ms = values[2];
-    config.width_x100 = values[3];
+    TransducerPlayConfig configs[RESPIRATION_ZONE_COUNT];
     for (uint32_t i = 0; i < RESPIRATION_ZONE_COUNT; i++) {
-      if (values[5U + i * 2U] > 100U) return;
-      config.frequency_hz[i] = values[4U + i * 2U];
-      config.amplitude[i] =
-          (uint16_t)((values[5U + i * 2U] * TRANSDUCER_DEFAULT_AMPLITUDE + 50U) / 100U);
+      if (values[i * 3 + 1] > 100U) return;
+      configs[i].frequency_hz = values[i * 3];
+      configs[i].amplitude = (uint16_t)((values[i * 3 + 1] * TRANSDUCER_DEFAULT_AMPLITUDE + 50U) / 100U);
+      configs[i].duration_ms = values[i * 3 + 2];
     }
-    result = respiration_loop(&config, 0);
+    result = respiration_loop(configs, 0);
     snprintf(reply, reply_size, result == HAL_OK ? "OK\n" : "ERR command\n");
     return;
   }

@@ -1,6 +1,8 @@
 #ifndef LAPTOP_SERIAL_H
 #define LAPTOP_SERIAL_H
 
+#include <stdint.h>
+
 /**
  * @brief Configure the USART2 laptop connection and reset receive buffers and stored settings.
  *
@@ -37,5 +39,14 @@ void LaptopSerial_Poll(void);
  *   damaged.
  */
 void LaptopSerial_IRQHandler(void);
+/**
+ * @brief Queue bytes received from another link (USB CDC) for command parsing.
+ *
+ * @param data Received bytes.
+ * @param length Number of bytes.
+ * @note Interrupt-safe; call from CDC_Receive_FS(). Commands still execute in
+ *   LaptopSerial_Poll().
+ */
+void LaptopSerial_ReceiveBytes(const uint8_t *data, uint32_t length);
 
 #endif

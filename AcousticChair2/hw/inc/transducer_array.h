@@ -115,37 +115,22 @@ HAL_StatusTypeDef TransducerArray_SetAmplitude(TransducerChannel channel,
 HAL_StatusTypeDef TransducerArray_TestChannelA(uint32_t frequency_hz,
                                                uint16_t amplitude);
 
-/* Respiration sweep: an intensity "spot" glides A -> D while inhaling, D -> A
- * while exhaling, then rests on A during the pause. Each output's amplitude is a
- * raised-cosine window of its distance from the spot, so neighbours overlap. */
-#define RESPIRATION_ZONE_COUNT       4U
-#define RESPIRATION_UPDATE_MS        20U    /* control rate: 50 Hz */
-#define RESPIRATION_FADE_IN_MS       1000U  /* whole-loop fade-in on start */
-#define RESPIRATION_MIN_PHASE_MS     200U
-#define RESPIRATION_MAX_PHASE_MS     60000U
-#define RESPIRATION_MIN_WIDTH_X100   50U
-#define RESPIRATION_MAX_WIDTH_X100   400U
-
-typedef struct
-{
-  uint32_t inhale_ms;   /* A -> D glide, MIN..MAX_PHASE_MS */
-  uint32_t exhale_ms;   /* D -> A glide, MIN..MAX_PHASE_MS */
-  uint32_t pause_ms;    /* rest on A, 0..MAX_PHASE_MS */
-  uint32_t width_x100;  /* window reach in zones x100; silent beyond it */
-  uint32_t frequency_hz[RESPIRATION_ZONE_COUNT];        /* ordered A..D */
-  uint16_t amplitude[RESPIRATION_ZONE_COUNT];           /* peak code at spot */
-} RespirationConfig;
-
 /**
- * @brief Start, or update, the smooth A-D-A respiration sweep.
- * @param config Non-NULL validated sweep settings.
- * @param cycles Number of complete breaths; zero repeats indefinitely.
+ * @brief Play A-B-C-D-C-B repeatedly, returning to A, one zone at a time.
+ * @param configs Non-NULL array of RESPIRATION_ZONE_COUNT configurations, ordered
+ *   A through D. Within each zone's duration_ms the sine amplitude fades in from
+ *   0 to amplitude over the first half and back to 0 over the second half.
+ *   duration_ms must exceed the soft start + soft stop time and be at most
+ *   RESPIRATION_MAX_ZONE_MS.
+ * @param cycles Number of complete sequences; zero repeats indefinitely.
  * @return HAL_OK when accepted, HAL_ERROR for invalid settings.
- * @note Nonblocking; call Respiration_Poll from main. All RESPIRATION_ZONE_COUNT
- * outputs stay on (DC bias) for the whole loop and only their sine amplitude
- * changes. Updating an active loop keeps the current point in the breath.
+ * @note Nonblocking. Call Respiration_Poll from main. Updating an active loop
+ * applies settings at the next zone boundary without resetting A-B-C-D-C-B order.
  */
-HAL_StatusTypeDef respiration_loop(const RespirationConfig *config, uint32_t cycles);
+#define RESPIRATION_ZONE_COUNT   4U
+#define RESPIRATION_MAX_ZONE_MS  600000U
+HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[RESPIRATION_ZONE_COUNT],
+                                   uint32_t cycles);
 
 void Respiration_Poll(void);
 void Respiration_Stop(void);

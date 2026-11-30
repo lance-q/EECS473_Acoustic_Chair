@@ -2,6 +2,9 @@
 #include "laptop_commands.h"
 #include "transducer_config.h"
 #include "stm32l4xx_hal.h"
+#if LAPTOP_LINK_USB
+#include "usb_link.h"
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -17,10 +20,43 @@ static char line[LINE_CAPACITY];
 static size_t line_length;
 static bool discard_line;
 
+/* Append received bytes to the command queue. Safe from any interrupt priority. */
+static void QueueBytes(const uint8_t *data, uint32_t length)
+{
+  uint32_t interrupt_state = __get_PRIMASK();
+  __disable_irq();
+  for (uint32_t i = 0U; i < length; i++)
+  {
+    uint32_t next = (rx_head + 1U) % RX_CAPACITY;
+    if (next == rx_tail)
+    {
+      rx_fault = true;
+      break;
+    }
+    rx_buffer[rx_head] = data[i];
+    rx_head = next;
+  }
+  if (interrupt_state == 0U) __enable_irq();
+}
+
+/* LaptopSerial_ReceiveBytes():
+ * See laptop_serial.h for purpose, arguments, and return value. */
+void LaptopSerial_ReceiveBytes(const uint8_t *data, uint32_t length)
+{
+  if ((data != NULL) && (length != 0U)) QueueBytes(data, length);
+}
+
 /* LaptopSerial_Init():
  * See laptop_serial.h for purpose, arguments, and return value. */
 void LaptopSerial_Init(void)
 {
+  LaptopCommands_Init();
+  rx_head = 0U;
+  rx_tail = 0U;
+  rx_fault = false;
+  line_length = 0U;
+  discard_line = false;
+#if LAPTOP_LINK_UART
   __HAL_RCC_USART2_CLK_ENABLE();
   /* Preserve the CubeMX pin swap through the peripheral reset below. */
   const uint32_t pin_swap = READ_BIT(USART2->CR2, USART_CR2_SWAP);
@@ -29,15 +65,10 @@ void LaptopSerial_Init(void)
   SET_BIT(USART2->CR2, pin_swap);
   CLEAR_BIT(RCC->CCIPR, RCC_CCIPR_USART2SEL); /* USART clock = APB1 clock. */
   USART2->BRR = (HAL_RCC_GetPCLK1Freq() + LAPTOP_BAUD_RATE / 2U) / LAPTOP_BAUD_RATE;
-  LaptopCommands_Init();
-  rx_head = 0U;
-  rx_tail = 0U;
-  rx_fault = false;
-  line_length = 0U;
-  discard_line = false;
   USART2->CR1 = USART_CR1_RE | USART_CR1_TE | USART_CR1_RXNEIE | USART_CR1_UE;
   HAL_NVIC_SetPriority(USART2_IRQn, 3U, 0U);
   HAL_NVIC_EnableIRQ(USART2_IRQn);
+#endif
 }
 
 /* LaptopSerial_IRQHandler():
@@ -53,13 +84,7 @@ void LaptopSerial_IRQHandler(void)
   if ((flags & USART_ISR_RXNE) != 0U)
   {
     uint8_t byte = (uint8_t)USART2->RDR;
-    uint32_t next = (rx_head + 1U) % RX_CAPACITY;
-    if (next == rx_tail) rx_fault = true;
-    else
-    {
-      rx_buffer[rx_head] = byte;
-      rx_head = next;
-    }
+    QueueBytes(&byte, 1U);
   }
 }
 
@@ -74,6 +99,12 @@ void LaptopSerial_IRQHandler(void)
  */
 static void SendReply(const char *reply)
 {
+#if LAPTOP_LINK_USB
+  size_t length = 0U;
+  while (reply[length] != '\0') length++;
+  UsbLink_Write((const uint8_t *)reply, (uint32_t)length);
+#endif
+#if LAPTOP_LINK_UART
   while (*reply != '\0')
   {
     uint32_t started = HAL_GetTick();
@@ -81,12 +112,16 @@ static void SendReply(const char *reply)
       if ((HAL_GetTick() - started) >= 20U) return;
     USART2->TDR = (uint8_t)*reply++;
   }
+#endif
 }
 
 /* LaptopSerial_Poll():
  * See laptop_serial.h for purpose, arguments, and return value. */
 void LaptopSerial_Poll(void)
 {
+#if LAPTOP_LINK_USB
+  UsbLink_Poll();
+#endif
   /* Bound work per call so main can also perform other application tasks. */
   for (uint32_t i = 0U; i < RX_CAPACITY; i++)
   {

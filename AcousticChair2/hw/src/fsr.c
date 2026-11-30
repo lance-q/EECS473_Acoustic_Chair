@@ -1,4 +1,8 @@
 #include "fsr.h"
+#include "transducer_config.h"
+#if LAPTOP_LINK_USB
+#include "usb_link.h"
+#endif
 #include <string.h>
 #include <math.h>
 #include <float.h>
@@ -224,5 +228,12 @@ void FSR_CaptureAndSend(UART_HandleTypeDef *uart,uint32_t seq)
     }
     uint16_t crc=FrameCrc(frame,(unsigned)(out-frame));
     PutU16(&out,crc);
+#if LAPTOP_LINK_USB
+    UsbLink_Write(frame,(uint32_t)(out-frame));
+#endif
+#if LAPTOP_LINK_UART
     HAL_UART_Transmit(uart,frame,(uint16_t)(out-frame),20);
+#else
+    (void)uart;
+#endif
 }

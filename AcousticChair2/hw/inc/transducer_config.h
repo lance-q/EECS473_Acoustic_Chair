@@ -29,6 +29,22 @@
 
 #define LAPTOP_BAUD_RATE 115200U
 
+/* Laptop link selection. Both can be on at once: commands are accepted from
+ * either link and every reply / FSR frame is sent on every enabled link.
+ *   LAPTOP_LINK_UART: USART2 (PA2/PA3) via the CP2102N on J7, or an external
+ *                     USB-UART adapter. The blocking UART send of each FSR frame
+ *                     takes ~6 ms; set to 0 when only USB is used.
+ *   LAPTOP_LINK_USB:  USB CDC virtual COM port on the flash connector J4. */
+#ifndef LAPTOP_LINK_UART
+#define LAPTOP_LINK_UART 0
+#endif
+#ifndef LAPTOP_LINK_USB
+#define LAPTOP_LINK_USB 1
+#endif
+#if (LAPTOP_LINK_UART == 0) && (LAPTOP_LINK_USB == 0)
+#error "Enable at least one laptop link"
+#endif
+
 /* Fade the complete DAC signal (DC bias and sine) on start/stop.
  * Start time also smooths amplitude updates. Set either time to 0 to disable
  * that fade. Tune these values and rebuild if a longer transition is needed. */

@@ -50,6 +50,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     hw/src/laptop_serial.c
     # Add user sources here
     hw/src/fsr.c
+    hw/src/usb_link.c
 )
 
 # The 4 kHz waveform ISR must leave time for a complete 400 kHz I2C frame.

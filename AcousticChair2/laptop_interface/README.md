@@ -91,20 +91,14 @@ viewer, run the following from the `AcousticChair2` directory:
 python -m laptop_interface.respiration_test
 ```
 
-The respiration loop is a smooth sweep across transducers A-D: the strongest
-point glides A -> D while inhaling and D -> A while exhaling (slowest at A and D),
-then rests on A for the optional pause. Each zone's strength is a raised-cosine
-window of its distance from that point, so neighbouring zones overlap. All four
-outputs stay on for the whole loop and only their sine amplitude changes.
-
-The page opens at **6 breaths/min**, **40%** inhale (4 s inhale, 6 s exhale),
-no pause, **1.5 zones** overlap width, and A-D each at **50 Hz**, **20%** peak
-amplitude. Rate is breaths per minute; the pause is a share of the whole cycle and
-the inhale share applies to the remaining moving time. A wider overlap makes more
-zones sound at once; 1.5 keeps the total output power constant (about 1.13 times
-one zone at full amplitude). Connect the board and click **Start / Apply parameters**
-to start; it does not start automatically. Clicking it again while running applies
-the new settings without restarting the breath. **Stop loop** stops the transducers.
+The respiration loop plays one transducer at a time in the order
+A -> B -> C -> D -> C -> B -> A (then B -> C -> ... again). Within each zone's
+duration the amplitude fades in from 0 to the set amplitude over the first half
+and back to 0 over the second half. The page opens with A-D each set to
+**50 Hz**, **20%** amplitude, and **2000 ms**. Connect the board and click
+**Start / Apply parameters** to start; it does not start automatically. Clicking
+it again while running applies the new settings from the next zone. **Stop loop**
+stops the transducers.
 Scroll down for both raw waveforms, both filtered waveforms, merged events, and
 the periodic breathing estimate. The same serial connection handles control and
 sensing; close other serial viewers before connecting.
@@ -132,7 +126,7 @@ history is retained and the error is shown in the sensing status area.
 | `STOP_ALL` | Stop every output, keeping settings |
 | `GET_STATUS` | `STATE,<count>,<active_mask>`; bit 0 corresponds to GUI transducer 1 |
 | `STATUS,<id>` | `STATUS,<id>,ON` or `STATUS,<id>,OFF` |
-| `RESP_START,<inhale_ms>,<exhale_ms>,<pause_ms>,<width_x100>,<freq_A>,<percent_A>,...,<freq_D>,<percent_D>` | Start the smooth A-D-A sweep, or update a running one without restarting it. Inhale/exhale 200-60000 ms, pause 0-60000 ms, width 50-400 (0.5-4 zones) |
+| `RESP_START,<freq_A>,<percent_A>,<ms_A>,...,<freq_D>,<percent_D>,<ms_D>` | Start the A-B-C-D-C-B-A loop, or update a running one from the next zone. Each zone fades in for half of `<ms>` and out for the other half; `<ms>` is 101-600000 |
 
 IDs are one-based decimal integers. Actions reply `OK` or `ERR command`.
 Malformed commands are rejected before changing settings or playback. All
@@ -145,7 +139,7 @@ cannot guarantee delivery of that command.
 
 ```sh
 python -m unittest discover -s hw/tests -p 'test_fsr*.py'
-QT_QPA_PLATFORM=offscreen python -m unittest laptop_interface.tests.test_sensing_reference laptop_interface.tests.test_fsr_recording_csv laptop_interface.tests.test_serial_stream laptop_interface.tests.test_gui_fsr_integration laptop_interface.tests.test_sensing_controls laptop_interface.tests.test_respiration_test laptop_interface.tests.test_respiration_sweep
+QT_QPA_PLATFORM=offscreen python -m unittest laptop_interface.tests.test_sensing_reference laptop_interface.tests.test_fsr_recording_csv laptop_interface.tests.test_serial_stream laptop_interface.tests.test_gui_fsr_integration laptop_interface.tests.test_sensing_controls laptop_interface.tests.test_respiration_test
 ```
 
 The FSR integration test feeds mixed binary frames and control replies through a
