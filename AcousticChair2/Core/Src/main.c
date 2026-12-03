@@ -130,10 +130,7 @@ int main(void)
   while (1)
   {
 
-    // Snoring holds the bladder at 1.0 kPa; otherwise it returns to 0.9 kPa.
-    AirControl_SetSnoring(0, true);
-    AirControl_SetSnoring(1, true);
-
+    // Sensor 1 executes two relative-pressure cycles inside this update.
     AirControl_Update();
     
     /* USER CODE END WHILE */
@@ -372,6 +369,17 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
+  // Keep the previously requested J9/PB6 and J17/PA15 pump outputs HIGH.
+  HAL_GPIO_WritePin(PUMP1_CTRL_GPIO_Port, PUMP1_CTRL_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(PUMP2_CTRL_GPIO_Port, PUMP2_CTRL_Pin, GPIO_PIN_SET);
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  GPIO_InitStruct.Pin = PUMP1_CTRL_Pin;
+  HAL_GPIO_Init(PUMP1_CTRL_GPIO_Port, &GPIO_InitStruct);
+  GPIO_InitStruct.Pin = PUMP2_CTRL_Pin;
+  HAL_GPIO_Init(PUMP2_CTRL_GPIO_Port, &GPIO_InitStruct);
+
 
   /* USER CODE END MX_GPIO_Init_2 */
 }

@@ -89,6 +89,12 @@ void Error_Handler(void);
 #define VALVE_2_CTRL_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
+// Active-high pump MOSFET outputs.
+#define PUMP1_CTRL_Pin GPIO_PIN_6
+#define PUMP1_CTRL_GPIO_Port GPIOB
+#define PUMP2_CTRL_Pin GPIO_PIN_15
+#define PUMP2_CTRL_GPIO_Port GPIOA
+
 
 /* USER CODE END Private defines */
 

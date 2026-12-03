@@ -120,6 +120,141 @@ static bool read_ready(uint32_t i, int32_t *raw) {
     return true;
 }
 
+static void consume(uint32_t i, float p, uint32_t now);
+
+#if AIR_RELATIVE_TEST_MODE
+typedef enum {
+    TRIAL_WAIT, TRIAL_INFLATE, TRIAL_HOLD, TRIAL_SETTLE,
+    TRIAL_MEASURE, TRIAL_DEFLATE, TRIAL_REST, TRIAL_DONE, TRIAL_FAULT
+} TrialPhase;
+
+static struct {
+    TrialPhase phase;
+    uint32_t since, started, inflate_ms, deflate_ms, pulse_ms, cycle;
+    int32_t baseline_raw;
+    const char *reason;
+} trial;
+
+static void trial_stop(uint32_t now, const char *reason) {
+    if (trial.phase == TRIAL_INFLATE) trial.inflate_ms = now - trial.since;
+    if (trial.phase == TRIAL_DEFLATE) trial.deflate_ms += now - trial.since;
+    close_both(0);
+    channels[0].status.state = AIR_SETTLE;
+    trial.phase = TRIAL_FAULT;
+    trial.reason = reason;
+}
+
+static void trial_settle(uint32_t now) {
+    settle(0, now);
+    trial.phase = TRIAL_SETTLE;
+    trial.since = now;
+}
+
+static void trial_finish(uint32_t now) {
+    close_both(0);
+    channels[0].status.state = AIR_SETTLE;
+    trial.since = now;
+    trial.phase = trial.cycle < AIR_TEST_CYCLES ? TRIAL_REST : TRIAL_DONE;
+}
+
+static void trial_init(void) {
+    memset(&trial, 0, sizeof(trial));
+    trial.reason = "none";
+    /* The bounded sequence starts once per boot, not per USB connection. */
+    (void)consume;
+}
+
+/* Run deadlines independently of ADC readiness and USB output. */
+static void trial_service(uint32_t now) {
+    for (uint32_t i = 1; i < AIR_CHANNELS; ++i) close_both(i);
+    if (trial.phase == TRIAL_DONE || trial.phase == TRIAL_FAULT) return;
+    if (trial.phase != TRIAL_WAIT && channels[0].status.fault) {
+        trial_stop(now, "sensor_timeout");
+        return;
+    }
+    if (trial.phase != TRIAL_WAIT && trial.phase != TRIAL_REST &&
+        now - trial.started >= AIR_TEST_CYCLE_TIMEOUT_MS) {
+        trial_stop(now, "cycle_timeout");
+        return;
+    }
+    if (trial.phase == TRIAL_REST && now - trial.since >= AIR_TEST_REPEAT_DELAY_MS) {
+        /* Wait for a fresh sensor-1 sample before opening the next cycle. */
+        trial.phase = TRIAL_WAIT;
+    } else if (trial.phase == TRIAL_INFLATE && now - trial.since >= INFLATE_TIMEOUT_MS) {
+        trial_stop(now, "inflate_timeout");
+    } else if (trial.phase == TRIAL_HOLD && now - trial.since >= AIR_TEST_HOLD_MS) {
+        trial_settle(now);
+    } else if (trial.phase == TRIAL_SETTLE && now - trial.since >= PRESSURE_SETTLE_MS) {
+        channels[0].status.state = AIR_MEASURE;
+        trial.phase = TRIAL_MEASURE;
+        trial.since = now;
+    } else if (trial.phase == TRIAL_MEASURE && now - trial.since >= AIR_TEST_STABLE_TIMEOUT_MS) {
+        trial_stop(now, "unstable_pressure");
+    } else if (trial.phase == TRIAL_DEFLATE && now - trial.since >= trial.pulse_ms) {
+        close_both(0);
+        trial.deflate_ms += now - trial.since;
+        if (trial.deflate_ms >= trial.inflate_ms) {
+            trial_finish(now);
+        } else {
+            trial_settle(now);
+        }
+    }
+}
+
+static void trial_sample(uint32_t now) {
+    Channel *s = &channels[0];
+    if (trial.phase == TRIAL_WAIT) {
+        if (now < AIR_TEST_START_DELAY_MS || s->status.fault) return;
+        /* Capture a fresh baseline immediately before opening sensor 1's valve. */
+        trial.baseline_raw = s->status.raw_adc;
+        trial.started = now;
+        trial.inflate_ms = 0;
+        trial.deflate_ms = 0;
+        trial.pulse_ms = 0;
+        ++trial.cycle;
+        inflate(0, now);
+        trial.since = HAL_GetTick();
+        trial.phase = TRIAL_INFLATE;
+    } else if (trial.phase == TRIAL_INFLATE) {
+        float delta_kpa = ((float)s->status.raw_adc - (float)trial.baseline_raw)
+                        / (pins[0].scale * 1000.0f);
+        if (delta_kpa >= AIR_TEST_DELTA_KPA) {
+            close_both(0);
+            now = HAL_GetTick();
+            trial.inflate_ms = now - trial.since;
+            s->status.state = AIR_SETTLE;
+            trial.phase = TRIAL_HOLD;
+            trial.since = now;
+        }
+    } else if (trial.phase == TRIAL_MEASURE) {
+        if (s->discard) { s->discard = false; return; }
+        float p = s->status.pressure_kpa;
+        if (!s->count) { s->low = p; s->high = p; }
+        if (p < s->low) s->low = p;
+        if (p > s->high) s->high = p;
+        if (++s->count < PRESSURE_WINDOW_SAMPLES) return;
+        s->count = 0;
+        if (s->high - s->low > PRESSURE_STABLE_RANGE_KPA) return;
+        uint32_t remaining = trial.inflate_ms - trial.deflate_ms;
+        trial.pulse_ms = remaining < DEFLATE_PULSE_MS ? remaining : DEFLATE_PULSE_MS;
+        if (!trial.pulse_ms) {
+            trial_finish(now);
+            return;
+        }
+        deflate(0, now);
+        trial.since = HAL_GetTick();
+        trial.phase = TRIAL_DEFLATE;
+    }
+}
+
+static const char *trial_name(void) {
+    static const char *names[] = {"WAIT_10S", "INFLATE", "HOLD_3S", "SETTLE",
+        "MEASURE", "DEFLATE", "WAIT_5S", "DONE", "FAULT"};
+    return names[trial.phase];
+}
+#endif
+
+
 /**************************** air_sensor interface ****************************/
 
 void AirSensor_Init(void) {
@@ -135,6 +270,9 @@ void AirSensor_Init(void) {
 
 void AirControl_Init(void) {
     memset(channels, 0, sizeof(channels));
+#if AIR_RELATIVE_TEST_MODE
+    trial_init();
+#endif
     uint32_t now = HAL_GetTick();
 
     for(uint32_t i = 0; i < AIR_CHANNELS; i++) {
@@ -222,14 +360,20 @@ void AirControl_Update(void) {
     /* Service all valve deadlines before reading any converter. */
     for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
         Channel *s = &channels[i];
+#if !AIR_RELATIVE_TEST_MODE
         if (s->status.state == AIR_DEFLATE && (uint32_t)(now - s->since) >= DEFLATE_PULSE_MS) settle(i, now);
         if (s->status.state == AIR_INFLATE && (uint32_t)(now - s->since) >= INFLATE_TIMEOUT_MS) settle(i, now);
         if (s->status.state == AIR_SETTLE && (uint32_t)(now - s->since) >= PRESSURE_SETTLE_MS) s->status.state = AIR_MEASURE;
+#endif
         if (!s->status.fault && (uint32_t)(now - s->last_read) >= SENSOR_TIMEOUT_MS) {
             settle(i, now);
             s->status.fault = 1;
         }
     }
+
+#if AIR_RELATIVE_TEST_MODE
+    trial_service(HAL_GetTick());
+#endif
 
     for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
         Channel *s = &channels[i];
@@ -243,6 +387,10 @@ void AirControl_Update(void) {
         if (raw == 0 || raw == -1 || raw == 8388607 || raw == -8388608) {
             settle(i, now);
             s->status.fault = 1;
+#if AIR_RELATIVE_TEST_MODE
+            if (i == 0 && trial.phase != TRIAL_DONE && trial.phase != TRIAL_FAULT)
+                trial_stop(now, "invalid_adc");
+#endif
             continue;
         }
 
@@ -259,6 +407,9 @@ void AirControl_Update(void) {
         }
 #if AIR_CALIBRATION_MODE
         (void)consume;  // controller disabled: consume() is the only thing that opens valves
+#elif AIR_RELATIVE_TEST_MODE
+        trial_service(now);
+        if (i == 0) trial_sample(now);
 #else
         consume(i, s->status.pressure_kpa, now);
 #endif
@@ -267,7 +418,7 @@ void AirControl_Update(void) {
     /* Log all channels on one line once per second over USB CDC. */
     static uint32_t last_log = 0;
     if ((uint32_t)(HAL_GetTick() - last_log) >= 1000U) {
-        static char msg[256];
+        static char msg[512];
         unsigned used = 0;
 #if AIR_CALIBRATION_MODE
         /* CSV: CAL,t_ms,raw1,n1,raw2,n2,raw3,n3
@@ -307,6 +458,23 @@ void AirControl_Update(void) {
             if (n < 0 || (unsigned)n >= sizeof(msg) - used) return;
             used += (unsigned)n;
         }
+#endif
+
+#if AIR_RELATIVE_TEST_MODE
+        uint32_t log_now = HAL_GetTick();
+        uint32_t in_ms = trial.inflate_ms;
+        uint32_t out_ms = trial.deflate_ms;
+        if (trial.phase == TRIAL_INFLATE) in_ms = log_now - trial.since;
+        if (trial.phase == TRIAL_DEFLATE) out_ms += log_now - trial.since;
+        int32_t delta_pa = trial.phase == TRIAL_WAIT ? 0 :
+            (int32_t)(((float)channels[0].status.raw_adc - (float)trial.baseline_raw) / pins[0].scale);
+        int extra = snprintf(msg + used, sizeof(msg) - used,
+            " | t_ms=%lu Trial=%s Cycle=%lu/%lu DeltaPa=%ld InMs=%lu OutMs=%lu Reason=%s",
+            (unsigned long)log_now, trial_name(), (unsigned long)trial.cycle,
+            (unsigned long)AIR_TEST_CYCLES, (long)delta_pa,
+            (unsigned long)in_ms, (unsigned long)out_ms, trial.reason);
+        if (extra < 0 || (unsigned)extra >= sizeof(msg) - used) return;
+        used += (unsigned)extra;
 #endif
 
         if (used + 2U < sizeof(msg)) {
