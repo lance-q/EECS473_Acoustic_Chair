@@ -20,7 +20,7 @@
 
 // Safety limits are relative (raw rise above a reference), so a sensor that drifts upward does not trigger them.
 #define MAX_RISE_KPA 0.2f               // INFLATE stops (-> HOLD) once raw is this far above zero_for_init.
-#define INFLATE_TIMEOUT_MS 10000U       // Safety: INFLATE never lasts longer than this (-> TIMEOUT -> INIT).
+#define INFLATE_TIMEOUT_MS 10000U       // Safety: INFLATE never lasts longer than this (-> ABORT -> INIT).
 
 #define INIT_SETTLE_MS 1500U            // INIT: wait this long after entering before recording the baseline.
 #define ZERO_SAMPLES 8U                 // INIT: number of raw samples averaged into the baseline (~0.8 s at 10 Hz).
@@ -28,7 +28,7 @@
                                         //          Change at run time with AirControl_SetInflateDelta().
 // DEFLATE: after snoring stops, the deflate valve stays open as long as the last INFLATE took (inflate_ms).
 
-#define SENSOR_TIMEOUT_MS 1000U         // No reading from a sensor for this long -> fault.
+#define SENSOR_TIMEOUT_MS 1000U         // No reading from a sensor for this long -> fault (-> ABORT -> INIT).
 
 #define HX710_ATM_RAW_1 1089642L        // Set each offset using its own sensor at atmospheric pressure.
 #define HX710_ATM_RAW_2 -1222551L
@@ -46,13 +46,14 @@
                                                 // this far above its first reading of the startup
 
 // Per-channel cycle: INIT -> INFLATE -> HOLD -> DEFLATE -> INIT -> ...
-// INFLATE timed out:  INIT -> INFLATE -> TIMEOUT -> INIT -> ...
+// INFLATE timeout or sensor fault in any state: -> ABORT -> INIT
 typedef enum {
     AIR_INIT,       // valves closed
     AIR_INFLATE,    // inflate valve open
     AIR_HOLD,       // valves closed
     AIR_DEFLATE,    // deflate valve open for inflate_ms
-    AIR_TIMEOUT     // INFLATE timed out: deflate valve open for inflate_ms, then INIT
+    AIR_ABORT       // cycle aborted (INFLATE timeout or sensor fault): deflate valve open
+                    // long enough to let out what this cycle put in, then INIT
 } AirState;
 
 typedef struct {

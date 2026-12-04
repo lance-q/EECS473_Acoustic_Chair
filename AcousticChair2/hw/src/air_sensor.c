@@ -45,6 +45,10 @@ typedef struct {
     int32_t snore_diff;     // raw at snore detection - zero_for_init (how far the user has shifted)
     int32_t target_raw;     // INFLATE stops once raw reaches this
     uint32_t inflate_ms;    // how long the last INFLATE took; DEFLATE lasts this long
+
+    // ABORT: why the cycle was aborted and how long to deflate before INIT.
+    uint32_t abort_ms;
+    const char *abort_why;  // "ABORT_TIMEOUT" or "ABORT_SENSOR", shown in the log
 } Channel;
 
 
@@ -115,10 +119,38 @@ static void set_deflate(uint32_t i, uint32_t now) { // set to AIR_DEFLATE state,
     channels[i].since = now;
 }
 
-static void set_timeout(uint32_t i, uint32_t now) { // INFLATE timed out: set to AIR_TIMEOUT, deflate valve open
-    open_deflate(i);
-    channels[i].status.state = AIR_TIMEOUT;
-    channels[i].since = now;
+static void set_abort(uint32_t i, uint32_t now, uint32_t deflate_ms, const char *why) { // set to AIR_ABORT
+    Channel *s = &channels[i];
+    if (deflate_ms) open_deflate(i); else close_both(i);    // nothing to let out: valves closed
+    s->status.state = AIR_ABORT;
+    s->since = now;
+    s->abort_ms = deflate_ms;
+    s->abort_why = why;
+}
+
+/* Sensor fault: let out what this cycle has put in so far, then INIT.
+   The deflate time is worked out from the state the fault happened in. */
+static void abort_on_fault(uint32_t i, uint32_t now) {
+    Channel *s = &channels[i];
+    uint32_t in_state = now - s->since;
+
+    switch (s->status.state) {
+    case AIR_INIT:      // nothing inflated in this cycle
+        set_abort(i, now, 0, "ABORT_SENSOR");
+        break;
+    case AIR_INFLATE:   // let out what went in so far
+        s->inflate_ms = in_state;
+        set_abort(i, now, in_state, "ABORT_SENSOR");
+        break;
+    case AIR_HOLD:      // let out the whole last inflation
+        set_abort(i, now, s->inflate_ms, "ABORT_SENSOR");
+        break;
+    case AIR_DEFLATE:   // finish the rest of the deflation
+        set_abort(i, now, in_state < s->inflate_ms ? s->inflate_ms - in_state : 0, "ABORT_SENSOR");
+        break;
+    case AIR_ABORT:     // already letting air out
+        break;
+    }
 }
 
 /********************************** startup ***********************************/
@@ -311,7 +343,7 @@ static void channel_step(uint32_t i, uint32_t now) {
 #endif                                          // timed mode: ends after HOLD_DURATION_MS, see AirControl_Update()
         break;
 
-    case AIR_TIMEOUT:   // same as DEFLATE, only entered from an INFLATE timeout
+    case AIR_ABORT:     // ends after abort_ms, see AirControl_Update() -> set_init(i, now)
     case AIR_DEFLATE:   // ends after inflate_ms, see AirControl_Update() -> set_init(i, now)
         break;
     }
@@ -328,7 +360,7 @@ void AirControl_Update(void) {
         if (startup_step == STARTUP_DONE && s->status.state == AIR_INFLATE &&
             (uint32_t)(now - s->since) >= INFLATE_TIMEOUT_MS) {
             s->inflate_ms = now - s->since;     // how long the inflate valve was open
-            set_timeout(i, now);    // safety: stop inflating, let out what went in, then INIT
+            set_abort(i, now, s->inflate_ms, "ABORT_TIMEOUT");  // safety: let out what went in, then INIT
         }
 #if !AIR_SNORE_TRIGGER
         if (startup_step == STARTUP_DONE && s->status.state == AIR_HOLD &&
@@ -336,14 +368,17 @@ void AirControl_Update(void) {
             set_deflate(i, now);    // timed mode: held long enough, deflate for inflate_ms
         }
 #endif
-        if (startup_step == STARTUP_DONE &&
-            (s->status.state == AIR_DEFLATE || s->status.state == AIR_TIMEOUT) &&
+        if (startup_step == STARTUP_DONE && s->status.state == AIR_DEFLATE &&
             (uint32_t)(now - s->since) >= s->inflate_ms) {
             set_init(i, now);   // deflated as long as it inflated: back to INIT (new baseline)
         }
+        if (startup_step == STARTUP_DONE && s->status.state == AIR_ABORT &&
+            (uint32_t)(now - s->since) >= s->abort_ms) {
+            set_init(i, now);   // aborted cycle has let its air out: back to INIT (new baseline)
+        }
         if (!s->status.fault && (uint32_t)(now - s->last_read) >= SENSOR_TIMEOUT_MS) {
-            s->status.fault = 1;
-            if (startup_step == STARTUP_DONE) set_init(i, now);
+            s->status.fault = 1;    // no reading for too long
+            if (startup_step == STARTUP_DONE) abort_on_fault(i, now);
         }
     }
 
@@ -357,8 +392,10 @@ void AirControl_Update(void) {
 
         /* Reject obvious stuck-low and saturated converter words. */
         if (raw == 0 || raw == -1 || raw == 8388607 || raw == -8388608) {
-            s->status.fault = 1;
-            if (startup_step == STARTUP_DONE) set_init(i, now);
+            if (!s->status.fault) {
+                s->status.fault = 1;
+                if (startup_step == STARTUP_DONE) abort_on_fault(i, now);
+            }
             continue;
         }
 
@@ -368,9 +405,11 @@ void AirControl_Update(void) {
         cal_sum[i] += raw;
         cal_n[i]++;
 #endif
-        if (s->status.fault) {  // sensor is back: restart this channel from INIT
+        if (s->status.fault) {  // sensor is back
             s->status.fault = 0;
-            if (startup_step == STARTUP_DONE) set_init(i, now);
+            // An ABORT still letting air out finishes first (it then goes to INIT);
+            // otherwise restart this channel from INIT with a fresh baseline.
+            if (startup_step == STARTUP_DONE && s->status.state != AIR_ABORT) set_init(i, now);
             continue;
         }
 
@@ -416,7 +455,7 @@ void AirControl_Update(void) {
 #else
         /* Cycle state of each channel; during the startup sequence every channel
            shows the startup step instead (the cycle has not started yet). */
-        static const char *const state_names[] = {"INIT", "INFLATE", "HOLD", "DEFLATE", "TIMEOUT"};
+        static const char *const state_names[] = {"INIT", "INFLATE", "HOLD", "DEFLATE", "ABORT"};
         static const char *const startup_names[] = {"START_INFLATE", "START_WAIT", "START_DEFLATE", "DONE"};
 
         for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
@@ -430,7 +469,8 @@ void AirControl_Update(void) {
             const char *valve = p->fault ? "FAULT" :
                 (in ? "INFLATE" : (ex ? "DEFLATE" : "CLOSED"));
             const char *state = (startup_step != STARTUP_DONE) ? startup_names[startup_step]
-                                                               : state_names[p->state];
+                              : (p->state == AIR_ABORT && channels[i].abort_why) ? channels[i].abort_why
+                              : state_names[p->state];
 
             int n = snprintf(msg + used, sizeof(msg) - used,
                 "%sSensor%lu: raw=%ld %s%lu.%03lu kPa %s state=%s",
