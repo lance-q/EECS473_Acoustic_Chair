@@ -3,8 +3,6 @@
 #include <string.h>
 #include <stdio.h>
 #include "usbd_cdc_if.h"
-// extern UART_HandleTypeDef huart2;
-//1112
 
 // air_sensor.h defines AirState and AirStatus
 
@@ -29,17 +27,32 @@ static const Pins pins[AIR_CHANNELS] = {
 
 typedef struct {
     AirStatus status;
-    uint32_t since;         // time entered current status
+    uint32_t since;         // time (HAL_GetTick) when the current state was entered
     uint32_t last_read;     // last time it successfully read HX710
-    uint32_t hold_since;    // first time it reached target_kpa while inflating
-    bool snoring;
-    bool holding;           // whether the pressure is currently above the target while inflating
-    bool discard;
-    uint32_t count;         // number of samples collected
-    float sum, low, high;
+    bool snoring;           // set by AirControl_SetSnoring()
+
+    // Startup: first raw reading, reference for the startup over-inflation limit.
+    int32_t startup_ref_raw;
+    bool startup_ref_ok;
+
+    // INIT: raw baseline (the "0") taken each time the channel enters INIT.
+    int32_t zero_for_init;  // averaged raw value, valid once zero_ready is true
+    int64_t zero_sum;       // sum of the raw samples collected so far
+    uint32_t zero_n;        // number of raw samples collected so far
+    bool zero_ready;        // baseline recorded for this INIT
+
+    // INFLATE: set at the moment snoring is detected.
+    int32_t snore_diff;     // raw at snore detection - zero_for_init (how far the user has shifted)
+    int32_t target_raw;     // INFLATE stops once raw reaches this
+    uint32_t inflate_ms;    // how long the last INFLATE took; DEFLATE lasts this long
 } Channel;
 
+
+
 static Channel channels[AIR_CHANNELS];
+
+static float inflate_delta_kpa = INFLATE_DELTA_KPA;   // INFLATE target above the snore-time raw, adjustable
+
 
 #if AIR_CALIBRATION_MODE
 // Sum and count of the valid raw samples since the last CAL log line, per channel.
@@ -52,39 +65,107 @@ static void delay_us(uint32_t us) { // delay in us
     while ((uint32_t)(DWT->CYCCNT-start) < us * (SystemCoreClock/1000000U)) {}
 }
 
+static int32_t kpa_to_raw(uint32_t i, float kpa) { // a pressure difference in kPa -> raw counts
+    return (int32_t)(kpa * pins[i].scale * 1000.0f);
+}
+
 static void close_both(uint32_t i) { // close both valve for one channel, set valve ctrl gpio low
     HAL_GPIO_WritePin(pins[i].ip, pins[i].in, GPIO_PIN_RESET);
     HAL_GPIO_WritePin(pins[i].ep, pins[i].ex, GPIO_PIN_RESET);
 }
 
-static void settle(uint32_t i, uint32_t now) { // set to AIR_SETTLE state
-    Channel *s = &channels[i];
+static void open_inflate(uint32_t i) { // only the inflate valve open
     close_both(i);
-    s->status.state = AIR_SETTLE;
-    s->since = now;
-    s->holding = false;
-    s->count = 0;
-    s->sum = 0;
-    s->discard = true;
-}
-
-static float target_kpa(const Channel *s) { // get target_kpa
-    return s->snoring ? SNORE_PRESSURE_KPA : REST_PRESSURE_KPA;
-}
-
-static void inflate(uint32_t i,uint32_t now) { // set to AIR_INFLATE state
-    close_both(i);
-    channels[i].status.state = AIR_INFLATE;
-    channels[i].since = now;
-    channels[i].holding = false;
     HAL_GPIO_WritePin(pins[i].ip, pins[i].in, GPIO_PIN_SET);
 }
 
-static void deflate(uint32_t i,uint32_t now) { // set to AIR_DEFLATE state
+static void open_deflate(uint32_t i) { // only the deflate valve open
     close_both(i);
+    HAL_GPIO_WritePin(pins[i].ep, pins[i].ex, GPIO_PIN_SET);
+}
+
+/*************************** per-channel state cycle **************************/
+/*              INIT -> INFLATE -> HOLD -> DEFLATE -> INIT -> ...             */
+
+static void set_init(uint32_t i, uint32_t now) { // set to AIR_INIT state, valves closed
+    Channel *s = &channels[i];
+    close_both(i);
+    s->status.state = AIR_INIT;
+    s->since = now;
+    s->zero_sum = 0;            // a new baseline is recorded on every entry to INIT
+    s->zero_n = 0;
+    s->zero_ready = false;
+}
+
+static void set_inflate(uint32_t i, uint32_t now) { // set to AIR_INFLATE state, inflate valve open
+    open_inflate(i);
+    channels[i].status.state = AIR_INFLATE;
+    channels[i].since = now;
+}
+
+static void set_hold(uint32_t i, uint32_t now) { // set to AIR_HOLD state, valves closed
+    close_both(i);
+    channels[i].status.state = AIR_HOLD;
+    channels[i].since = now;
+}
+
+static void set_deflate(uint32_t i, uint32_t now) { // set to AIR_DEFLATE state, deflate valve open
+    open_deflate(i);
     channels[i].status.state = AIR_DEFLATE;
     channels[i].since = now;
-    HAL_GPIO_WritePin(pins[i].ep, pins[i].ex, GPIO_PIN_SET);
+}
+
+static void set_timeout(uint32_t i, uint32_t now) { // INFLATE timed out: set to AIR_TIMEOUT, deflate valve open
+    open_deflate(i);
+    channels[i].status.state = AIR_TIMEOUT;
+    channels[i].since = now;
+}
+
+/********************************** startup ***********************************/
+/* Runs once before the per-channel cycle starts, without blocking:
+     1. all inflate valves open   for INITIAL_VALVE_INFLATE_DURATION
+     2. all valves closed         for INITIAL_USER_WAIT_DURATION (user lies down)
+     3. all deflate valves open   for INITIAL_VALVE_DEFLATE_DURATION
+   then every channel starts its cycle in AIR_INIT.
+   Each step only records its start time; startup_update() is called from
+   AirControl_Update() and moves on once the time has passed. */
+
+typedef enum {
+    STARTUP_INFLATE,
+    STARTUP_WAIT_USER,
+    STARTUP_DEFLATE,
+    STARTUP_DONE
+} StartupStep;
+
+static StartupStep startup_step = STARTUP_DONE;
+static uint32_t startup_since;      // time the current startup step began
+
+static void startup_update(uint32_t now) {
+    uint32_t elapsed = now - startup_since;
+
+    switch (startup_step) {
+    case STARTUP_INFLATE:
+        if (elapsed < INITIAL_VALVE_INFLATE_DURATION) return;
+        for (uint32_t i = 0; i < AIR_CHANNELS; i++) close_both(i);
+        startup_step = STARTUP_WAIT_USER;
+        break;
+
+    case STARTUP_WAIT_USER:
+        if (elapsed < INITIAL_USER_WAIT_DURATION) return;
+        for (uint32_t i = 0; i < AIR_CHANNELS; i++) open_deflate(i);
+        startup_step = STARTUP_DEFLATE;
+        break;
+
+    case STARTUP_DEFLATE:
+        if (elapsed < INITIAL_VALVE_DEFLATE_DURATION) return;
+        for (uint32_t i = 0; i < AIR_CHANNELS; i++) set_init(i, now);
+        startup_step = STARTUP_DONE;
+        break;
+
+    default:
+        return;
+    }
+    startup_since = now;
 }
 
 // return true if the 24-bit data in ith HX710 is ready and read that data
@@ -119,7 +200,12 @@ static bool read_ready(uint32_t i, int32_t *raw) {
     *raw=(int32_t)v;
     return true;
 }
-
+// Raw to kpa
+static float convert(uint32_t i, int32_t raw){
+    float converted = (raw - pins[i].offset) / (pins[i].scale * 1000.0f);
+    channels[i].status.pressure_kpa=converted;
+    return converted;
+}
 /**************************** air_sensor interface ****************************/
 
 void AirSensor_Init(void) {
@@ -132,16 +218,37 @@ void AirSensor_Init(void) {
         HAL_GPIO_WritePin(pins[i].cp, pins[i].c, GPIO_PIN_RESET);
     }
 }
-
-void AirControl_Init(void) {
+void AirControl_Init(void) { // non-blocking: starts the startup sequence and returns
     memset(channels, 0, sizeof(channels));
     uint32_t now = HAL_GetTick();
 
     for(uint32_t i = 0; i < AIR_CHANNELS; i++) {
         channels[i].snoring = false;
         channels[i].last_read = now;
-        settle(i, now);
+        set_init(i, now);
     }
+
+#if AIR_CALIBRATION_MODE
+    startup_step = STARTUP_DONE;    // calibration: never open a valve
+#else
+    for(uint32_t i = 0; i < AIR_CHANNELS; i++) open_inflate(i);
+    startup_step = STARTUP_INFLATE;
+#endif
+    startup_since = now;
+}
+
+bool AirControl_StartupDone(void) { // true once the startup sequence has finished
+    return startup_step == STARTUP_DONE;
+}
+
+bool AirControl_SetInflateDelta(float kpa) { // used from the next snore detection on
+    if (!(kpa > 0.0f && kpa < MAX_RISE_KPA)) return false;
+    inflate_delta_kpa = kpa;
+    return true;
+}
+
+float AirControl_GetInflateDelta(void) {
+    return inflate_delta_kpa;
 }
 
 void AirControl_SetSnoring(uint32_t channel, bool snoring) { // set snoring to true if snoring is detected
@@ -153,81 +260,90 @@ void AirControl_SetSnoring(uint32_t channel, bool snoring) { // set snoring to t
 const AirStatus *AirControl_Status(uint32_t i) { // get current channel status
     return i < AIR_CHANNELS ? &channels[i].status : 0;
 }
-
-static void consume(uint32_t i,float p,uint32_t now) { // state machine
+/* One new reading (s->status.raw_adc) for channel i.
+   Only called after startup and while the sensor is healthy. */
+static void channel_step(uint32_t i, uint32_t now) {
     Channel *s = &channels[i];
-    if(s->status.state == AIR_INFLATE) {
-        if(p < target_kpa(s)) {
-            s->holding = false;
-            HAL_GPIO_WritePin(pins[i].ip, pins[i].in, GPIO_PIN_SET);
-            return;
+
+    switch (s->status.state) {
+    case AIR_INIT:
+        /* 1. Record the baseline: wait INIT_SETTLE_MS (valves just closed),
+              then average ZERO_SAMPLES raw values. */
+        if (!s->zero_ready) {
+            if ((uint32_t)(now - s->since) < INIT_SETTLE_MS) break;
+
+            s->zero_sum += s->status.raw_adc;
+            if (++s->zero_n < ZERO_SAMPLES) break;
+
+            s->zero_for_init = (int32_t)(s->zero_sum / (int64_t)s->zero_n);
+            s->zero_ready = true;
         }
 
-        if(!s->holding) {
-            s->holding = true;
-            s->hold_since = now;
+        /* 2. Baseline recorded: start inflating
+                AIR_SNORE_TRIGGER = 1: once this channel is snoring
+                AIR_SNORE_TRIGGER = 0: right away
+              At that moment: diff   = raw - zero_for_init
+                              target = zero_for_init + diff + delta (inflate_delta_kpa, in raw counts) */
+#if AIR_SNORE_TRIGGER
+        if (s->snoring) {
+#else
+        {
+#endif
+            int32_t delta_raw = kpa_to_raw(i, inflate_delta_kpa);
+            s->snore_diff = s->status.raw_adc - s->zero_for_init;
+            s->target_raw = s->zero_for_init + s->snore_diff + delta_raw;
+            set_inflate(i, now);
         }
+        break;
 
-        if((uint32_t)(now - s->hold_since) >= HIGH_PRESSURE_HOLD_MS) {
-            settle(i,now); // target reached and held: close, let it settle, re-measure
+    case AIR_INFLATE: {
+        bool reached = s->status.raw_adc >= s->target_raw;          // target set at snore detection
+        bool too_high = s->status.raw_adc - s->zero_for_init > kpa_to_raw(i, MAX_RISE_KPA); // safety
+        if (reached || too_high) {
+            s->inflate_ms = now - s->since;     // how long the inflate valve was open
+            set_hold(i, now);
         }
+        break;
+    }
+    case AIR_HOLD:
+#if AIR_SNORE_TRIGGER
+        if (!s->snoring) set_deflate(i, now);   // snoring stopped: deflate for inflate_ms
+#endif                                          // timed mode: ends after HOLD_DURATION_MS, see AirControl_Update()
+        break;
 
-    } else if (s->status.state == AIR_MEASURE) {
-        if(s->discard) { // discard the first pressure reading
-            s->discard = false;
-            return;
-        }
-
-        if(s->count == 0) {
-            s->low = p;
-            s->high = p;
-            s->sum = 0;
-        }
-
-        if(p < s->low) {
-            s->low = p;
-        }
-
-        if(p > s->high) {
-            s->high = p;
-        }
-
-        s->sum += p;
-        if(++s->count < PRESSURE_WINDOW_SAMPLES) return;
-
-        float average = s->sum / s->count;
-        s->count = 0;
-
-        if((s->high - s->low) > PRESSURE_STABLE_RANGE_KPA) return;
-
-        /* Below target: inflate up to it. Above target: one exhaust pulse,
-           then settle and re-measure. Inside the deadband: hold.
-           While snoring, overshoot above 1.0 is kept (no deflate) so the
-           bladder only deflates once snoring stops, unless it is unsafe. */
-        float target = target_kpa(s);
-        float deflate_above = s->snoring ? MAX_PRESSURE_KPA : target + PRESSURE_DEADBAND_KPA;
-        if(average < target - PRESSURE_DEADBAND_KPA) {
-            inflate(i, now);
-        } else if (average > deflate_above) {
-            deflate(i, now);
-        } else {
-            close_both(i);
-        }
+    case AIR_TIMEOUT:   // same as DEFLATE, only entered from an INFLATE timeout
+    case AIR_DEFLATE:   // ends after inflate_ms, see AirControl_Update() -> set_init(i, now)
+        break;
     }
 }
 
 void AirControl_Update(void) {
     uint32_t now = HAL_GetTick();
 
-    /* Service all valve deadlines before reading any converter. */
+    if (startup_step != STARTUP_DONE) startup_update(now);
+
+    /* Time-based checks before reading any converter. */
     for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
         Channel *s = &channels[i];
-        if (s->status.state == AIR_DEFLATE && (uint32_t)(now - s->since) >= DEFLATE_PULSE_MS) settle(i, now);
-        if (s->status.state == AIR_INFLATE && (uint32_t)(now - s->since) >= INFLATE_TIMEOUT_MS) settle(i, now);
-        if (s->status.state == AIR_SETTLE && (uint32_t)(now - s->since) >= PRESSURE_SETTLE_MS) s->status.state = AIR_MEASURE;
+        if (startup_step == STARTUP_DONE && s->status.state == AIR_INFLATE &&
+            (uint32_t)(now - s->since) >= INFLATE_TIMEOUT_MS) {
+            s->inflate_ms = now - s->since;     // how long the inflate valve was open
+            set_timeout(i, now);    // safety: stop inflating, let out what went in, then INIT
+        }
+#if !AIR_SNORE_TRIGGER
+        if (startup_step == STARTUP_DONE && s->status.state == AIR_HOLD &&
+            (uint32_t)(now - s->since) >= HOLD_DURATION_MS) {
+            set_deflate(i, now);    // timed mode: held long enough, deflate for inflate_ms
+        }
+#endif
+        if (startup_step == STARTUP_DONE &&
+            (s->status.state == AIR_DEFLATE || s->status.state == AIR_TIMEOUT) &&
+            (uint32_t)(now - s->since) >= s->inflate_ms) {
+            set_init(i, now);   // deflated as long as it inflated: back to INIT (new baseline)
+        }
         if (!s->status.fault && (uint32_t)(now - s->last_read) >= SENSOR_TIMEOUT_MS) {
-            settle(i, now);
             s->status.fault = 1;
+            if (startup_step == STARTUP_DONE) set_init(i, now);
         }
     }
 
@@ -241,33 +357,47 @@ void AirControl_Update(void) {
 
         /* Reject obvious stuck-low and saturated converter words. */
         if (raw == 0 || raw == -1 || raw == 8388607 || raw == -8388608) {
-            settle(i, now);
             s->status.fault = 1;
+            if (startup_step == STARTUP_DONE) set_init(i, now);
             continue;
         }
 
         s->status.raw_adc = raw;
-        s->status.pressure_kpa = (raw - pins[i].offset) / (pins[i].scale * 1000.0f);
+        convert(i, raw);        // kPa (absolute, via HX710_ATM_RAW_x) is only used for the log
 #if AIR_CALIBRATION_MODE
         cal_sum[i] += raw;
         cal_n[i]++;
 #endif
-        if (s->status.fault) {
+        if (s->status.fault) {  // sensor is back: restart this channel from INIT
             s->status.fault = 0;
-            settle(i, now);
+            if (startup_step == STARTUP_DONE) set_init(i, now);
             continue;
         }
+
+        if (startup_step != STARTUP_DONE) {
+            /* Startup is timed; only guard against over-inflation, relative to
+               this channel's first reading of the startup. */
+            if (!s->startup_ref_ok) {
+                s->startup_ref_raw = raw;
+                s->startup_ref_ok = true;
+            } else if (startup_step == STARTUP_INFLATE &&
+                       raw - s->startup_ref_raw > kpa_to_raw(i, INITIAL_MAX_RISE_KPA)) {
+                close_both(i);
+            }
+            continue;
+        }
+
 #if AIR_CALIBRATION_MODE
-        (void)consume;  // controller disabled: consume() is the only thing that opens valves
+        (void)channel_step;     // controller disabled: valves never open
 #else
-        consume(i, s->status.pressure_kpa, now);
+        channel_step(i, now);
 #endif
     }
 
     /* Log all channels on one line once per second over USB CDC. */
     static uint32_t last_log = 0;
     if ((uint32_t)(HAL_GetTick() - last_log) >= 1000U) {
-        static char msg[256];
+        static char msg[320];
         unsigned used = 0;
 #if AIR_CALIBRATION_MODE
         /* CSV: CAL,t_ms,raw1,n1,raw2,n2,raw3,n3
@@ -284,6 +414,11 @@ void AirControl_Update(void) {
             used += (unsigned)n;
         }
 #else
+        /* Cycle state of each channel; during the startup sequence every channel
+           shows the startup step instead (the cycle has not started yet). */
+        static const char *const state_names[] = {"INIT", "INFLATE", "HOLD", "DEFLATE", "TIMEOUT"};
+        static const char *const startup_names[] = {"START_INFLATE", "START_WAIT", "START_DEFLATE", "DONE"};
+
         for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
             AirStatus *p = &channels[i].status;
             int32_t milli = (int32_t)(p->pressure_kpa * 1000.0f);
@@ -292,17 +427,20 @@ void AirControl_Update(void) {
             /* Report commanded GPIO output levels, not the phase variable. */
             bool in = (pins[i].ip->ODR & pins[i].in) != 0;
             bool ex = (pins[i].ep->ODR & pins[i].ex) != 0;
-            const char *state = p->fault ? "FAULT" :
+            const char *valve = p->fault ? "FAULT" :
                 (in ? "INFLATE" : (ex ? "DEFLATE" : "CLOSED"));
+            const char *state = (startup_step != STARTUP_DONE) ? startup_names[startup_step]
+                                                               : state_names[p->state];
 
             int n = snprintf(msg + used, sizeof(msg) - used,
-                "%sSensor%lu: raw=%ld %s%lu.%03lu kPa %s",
+                "%sSensor%lu: raw=%ld %s%lu.%03lu kPa %s state=%s",
                 i ? " | " : "",
                 (unsigned long)(i + 1),
                 (long)p->raw_adc,
                 milli < 0 ? "-" : "",
                 (unsigned long)(mag / 1000U),
                 (unsigned long)(mag % 1000U),
+                valve,
                 state);
             if (n < 0 || (unsigned)n >= sizeof(msg) - used) return;
             used += (unsigned)n;

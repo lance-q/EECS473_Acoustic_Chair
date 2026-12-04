@@ -6,3 +6,8 @@
 
 cal_cold_start.csv
 cal_temp_60min.csv
+*.csv
+*.json
+Claude outputs/
+outputs/
+*.pyc
