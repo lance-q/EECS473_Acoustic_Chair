@@ -30,8 +30,7 @@ static int last_error = 0;
 static int last_dsp_ms = 0;
 static int last_cls_ms = 0;
 
-static int read_pcm_as_float(size_t offset, size_t length, float *out)
-{
+static int read_pcm_as_float(size_t offset, size_t length, float *out) {
     if (out == nullptr ||
         offset > EI_CLASSIFIER_SLICE_SIZE ||
         length > EI_CLASSIFIER_SLICE_SIZE - offset) {
@@ -47,8 +46,7 @@ static int read_pcm_as_float(size_t offset, size_t length, float *out)
 
 } // namespace
 
-extern "C" void snore_detector_last_timing(int *dsp_ms, int *cls_ms)
-{
+extern "C" void snore_detector_last_timing(int *dsp_ms, int *cls_ms) {
     if (dsp_ms != nullptr) {
         *dsp_ms = last_dsp_ms;
     }
@@ -57,18 +55,19 @@ extern "C" void snore_detector_last_timing(int *dsp_ms, int *cls_ms)
     }
 }
 
-extern "C" uint32_t snore_detector_model_frequency(void)
-{
+extern "C" uint32_t snore_detector_model_frequency(void) {
     return static_cast<uint32_t>(EI_CLASSIFIER_FREQUENCY);
 }
 
-extern "C" uint32_t snore_detector_slice_samples(void)
-{
+extern "C" uint32_t snore_detector_slice_samples(void) {
     return static_cast<uint32_t>(EI_CLASSIFIER_SLICE_SIZE);
 }
 
-extern "C" bool snore_detector_init(uint32_t actual_sample_rate_hz)
-{
+extern "C" uint32_t snore_detector_slice_room(void) {
+    return static_cast<uint32_t>(EI_CLASSIFIER_SLICE_SIZE - slice_filled);
+}
+
+extern "C" bool snore_detector_init(uint32_t actual_sample_rate_hz) {
     ready = false;
     last_error = 0;
     slice_filled = 0;
@@ -94,26 +93,19 @@ extern "C" bool snore_detector_init(uint32_t actual_sample_rate_hz)
     return true;
 }
 
-extern "C" void snore_detector_reset(void)
-{
-    if (!ready) {
-        return;
-    }
+extern "C" void snore_detector_reset(void) {
+    if (!ready) { return;}
     slice_filled = 0;
     completed_slices = 0;
     last_error = 0;
     run_classifier_init();
 }
 
-extern "C" int snore_detector_last_error(void)
-{
+extern "C" int snore_detector_last_error(void) {
     return last_error;
 }
 
-extern "C" SnoreStatus snore_detector_feed(const int16_t *pcm,
-                                             size_t count,
-                                             float *snore_score)
-{
+extern "C" SnoreStatus snore_detector_feed(const int16_t *pcm, size_t count, float *snore_score) {
     if (!ready || pcm == nullptr || snore_score == nullptr) {
         return SNORE_ERROR;
     }
@@ -137,8 +129,7 @@ extern "C" SnoreStatus snore_detector_feed(const int16_t *pcm,
         signal.get_data = &read_pcm_as_float;
 
         ei_impulse_result_t result = {};
-        const EI_IMPULSE_ERROR err =
-            run_classifier_continuous(&signal, &result, false);
+        const EI_IMPULSE_ERROR err = run_classifier_continuous(&signal, &result, false);
         slice_filled = 0;
         last_dsp_ms = result.timing.dsp;
         last_cls_ms = result.timing.classification;
