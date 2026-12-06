@@ -144,12 +144,14 @@ int main(void)
     // Snore flags for the air control.Change once per second
     // inside SnoreMonitor_Update(); each side holds for SNORE_RELEASE_MS
     // after its last snore, and a centred snore sets both sides.
-    bool snoring = SnoreMonitor_IsSnoring();
-    bool left_snoring = SnoreMonitor_IsLeftSnoring();
-    bool right_snoring = SnoreMonitor_IsRightSnoring();
+    bool left = SnoreMonitor_IsLeftSnoring();
+    bool right = SnoreMonitor_IsRightSnoring();
 
-    // TODO: pass to the air control
-  
+    // Left only -> bladder 0, right only -> bladder 2, both -> bladder 0; one bladder at a time.
+    AirControl_SetSnoreSide(left, right);
+
+    // Air control: startup sequence, valves and pressure sensors (non-blocking).
+    AirControl_Update();
 
     
     /* USER CODE END WHILE */

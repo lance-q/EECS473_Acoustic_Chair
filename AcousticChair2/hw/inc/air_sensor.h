@@ -12,10 +12,14 @@
 // 0 = normal pressure control.
 #define AIR_CALIBRATION_MODE 0
 
-// 1 = snore-driven: INIT -> INFLATE when snoring starts, HOLD -> DEFLATE when it stops.
+// 1 = snore-driven, one bladder at a time (snore flags from AirControl_SetSnoreSide()):
+//       left only -> channel 0, right only -> channel 2, both sides -> channel 0 (channel 1 is never used).
+//       The chosen channel goes INIT -> INFLATE -> HOLD. HOLD lasts until the side(s) that started
+//       the cycle stop snoring (left only: left, right only: right, both: both sides), then
+//       DEFLATE -> STABILIZE -> INIT. No other channel may start until that channel is back in INIT.
 // 0 = timed, no snore signal: INFLATE as soon as INIT has its baseline,
 //     HOLD for HOLD_DURATION_MS, then DEFLATE, then INIT again (repeats).
-#define AIR_SNORE_TRIGGER 0
+#define AIR_SNORE_TRIGGER 1
 #define HOLD_DURATION_MS 10000U         // HOLD length when AIR_SNORE_TRIGGER == 0
 
 // Safety limits are relative (raw rise above a reference), so a sensor that drifts upward does not trigger them.
@@ -53,10 +57,13 @@
                                                 // this far above its first reading of the startup
 
 // Per-channel cycle: INIT -> INFLATE -> HOLD -> DEFLATE -> STABILIZE -> INIT -> ...
-// After the startup sequence the channels take turns, 1 -> 2 -> 3 -> 1 ...: only the channel
-// whose turn it is may leave INIT; the others wait in INIT with their valves closed. The turn
-// passes on when that channel is back in INIT (cycle done, normally or via ABORT), or right away
-// if it cannot start (sensor fault; with AIR_SNORE_TRIGGER = 1 also when it is not snoring).
+// After the startup sequence:
+// - AIR_SNORE_TRIGGER = 1: at most one channel runs a cycle at a time. When a channel leaves INIT
+//   the bladder is marked busy; the mark is cleared when that channel enters INIT again (cycle
+//   done, normally or via ABORT). The other channels wait in INIT with their valves closed.
+// - AIR_SNORE_TRIGGER = 0: the channels take turns, 1 -> 2 -> 3 -> 1 ...: only the channel whose
+//   turn it is may leave INIT. The turn passes on when that channel is back in INIT, or right
+//   away if it cannot start (sensor fault).
 // INFLATE timeout, or sensor fault in INIT/INFLATE/HOLD: -> ABORT -> INIT
 // (a sensor fault during DEFLATE or STABILIZE is ignored: both are timed and finish as usual)
 typedef enum {
@@ -79,7 +86,8 @@ typedef struct {
 void AirSensor_Init(void);
 void AirControl_Init(void);              // non-blocking: starts the startup sequence
 void AirControl_Update(void);
-void AirControl_SetSnoring(uint32_t channel, bool snoring); // AIR_SNORE_TRIGGER = 1 only. true: INIT -> INFLATE; false: HOLD -> DEFLATE
+void AirControl_SetSnoreSide(bool left, bool right); // AIR_SNORE_TRIGGER = 1 only. Call every loop with
+                                                     // SnoreMonitor_IsLeftSnoring() / SnoreMonitor_IsRightSnoring().
 const AirStatus *AirControl_Status(uint32_t channel);
 bool AirControl_StartupDone(void);       // true once the startup sequence has finished
 bool AirControl_SetInflateDelta(float kpa); // delta for the next INFLATEs; false if not 0 < kpa < MAX_RISE_KPA

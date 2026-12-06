@@ -29,7 +29,6 @@ typedef struct {
     AirStatus status;
     uint32_t since;         // time (HAL_GetTick) when the current state was entered
     uint32_t last_read;     // last time it successfully read HX710
-    bool snoring;           // set by AirControl_SetSnoring()
 
     // Startup: first raw reading, reference for the startup over-inflation limit.
     int32_t startup_ref_raw;
@@ -62,6 +61,20 @@ static float inflate_delta_kpa = INFLATE_DELTA_KPA;   // INFLATE target above th
 // Turn-taking after startup: only channels[active_ch] may leave INIT.
 static uint32_t active_ch = 0;
 static bool active_started = false;     // the active channel has left INIT during this turn
+
+#if AIR_SNORE_TRIGGER
+#if AIR_CHANNELS < 3
+#error "Snore-driven mode uses channels 0 and 2."
+#endif
+// Which side(s) started the running cycle; decides when its HOLD ends.
+typedef enum { TRIG_LEFT, TRIG_RIGHT, TRIG_BOTH } SnoreTrigger;
+
+static bool snore_left = false;         // latest snore flags, set by AirControl_SetSnoreSide()
+static bool snore_right = false;
+static bool bladder_busy = false;       // a channel has left INIT and is not back in INIT yet
+static uint32_t busy_ch = 0;            // that channel (valid while bladder_busy)
+static SnoreTrigger busy_trigger = TRIG_LEFT;   // what started it; fixed until bladder_busy is cleared
+#endif
 
 
 #if AIR_CALIBRATION_MODE
@@ -109,6 +122,9 @@ static void set_init(uint32_t i, uint32_t now) { // set to AIR_INIT state, valve
     s->zero_sum = 0;            // a new baseline is recorded on every entry to INIT
     s->zero_n = 0;
     s->zero_ready = false;
+#if AIR_SNORE_TRIGGER
+    if (bladder_busy && busy_ch == i) bladder_busy = false;    // its cycle is over: a new one may start
+#endif
 }
 
 static void set_inflate(uint32_t i, uint32_t now) { // set to AIR_INFLATE state, inflate valve open
@@ -269,8 +285,9 @@ void AirSensor_Init(void) {
         HAL_GPIO_WritePin(pins[i].cp, pins[i].c, GPIO_PIN_RESET);
     }
 }
-/* Pass the turn on to the next channel once the active one has finished its cycle
-   (it is back in INIT), or right away if it cannot start one. */
+#if !AIR_SNORE_TRIGGER
+/* Timed mode: pass the turn on to the next channel once the active one has finished its
+   cycle (it is back in INIT), or right away if it cannot start one. */
 static void turn_update(void) {
     if (startup_step != STARTUP_DONE) return;
 
@@ -279,14 +296,12 @@ static void turn_update(void) {
 
     bool done = active_started;                         // left INIT and came back: cycle finished
     bool cannot_start = a->status.fault != 0;           // sensor fault: would wait in INIT forever
-#if AIR_SNORE_TRIGGER
-    cannot_start = cannot_start || !a->snoring;         // nothing to do for this channel now
-#endif
     if (done || cannot_start) {
         active_ch = (active_ch + 1U) % AIR_CHANNELS;
         active_started = false;
     }
 }
+#endif
 
 void AirControl_Init(void) { // non-blocking: starts the startup sequence and returns
     memset(channels, 0, sizeof(channels));
@@ -294,8 +309,13 @@ void AirControl_Init(void) { // non-blocking: starts the startup sequence and re
     active_started = false;
     uint32_t now = HAL_GetTick();
 
+#if AIR_SNORE_TRIGGER
+    snore_left = false;
+    snore_right = false;
+    bladder_busy = false;
+#endif
+
     for(uint32_t i = 0; i < AIR_CHANNELS; i++) {
-        channels[i].snoring = false;
         channels[i].last_read = now;
         set_init(i, now);
     }
@@ -323,11 +343,36 @@ float AirControl_GetInflateDelta(void) {
     return inflate_delta_kpa;
 }
 
-void AirControl_SetSnoring(uint32_t channel, bool snoring) { // set snoring to true if snoring is detected
-    if(channel < AIR_CHANNELS) {
-        channels[channel].snoring = snoring;
-    }
+void AirControl_SetSnoreSide(bool left, bool right) { // latest snore flag of each side (with its hold)
+#if AIR_SNORE_TRIGGER
+    snore_left = left;
+    snore_right = right;
+#else
+    (void)left;
+    (void)right;
+#endif
 }
+
+#if AIR_SNORE_TRIGGER
+/* Channel a new cycle would use for the current snore flags, and what starts it:
+   left only -> 0, right only -> 2, both -> 0. False if no side is snoring. */
+static bool snore_request(uint32_t *ch, SnoreTrigger *trig) {
+    if (snore_left && snore_right) { *ch = 0U; *trig = TRIG_BOTH;  return true; }
+    if (snore_left)                { *ch = 0U; *trig = TRIG_LEFT;  return true; }
+    if (snore_right)               { *ch = 2U; *trig = TRIG_RIGHT; return true; }
+    return false;
+}
+
+/* HOLD lasts while the side(s) that started the cycle still snore. */
+static bool trigger_still_snoring(SnoreTrigger trig) {
+    switch (trig) {
+    case TRIG_LEFT:  return snore_left;
+    case TRIG_RIGHT: return snore_right;
+    case TRIG_BOTH:  return snore_left || snore_right;  // deflate only once both sides have stopped
+    }
+    return false;
+}
+#endif
 
 const AirStatus *AirControl_Status(uint32_t i) { // get current channel status
     return i < AIR_CHANNELS ? &channels[i].status : 0;
@@ -349,12 +394,18 @@ static void channel_step(uint32_t i, uint32_t now) {
             s->zero_ready = true;
         }
 
-        /* 2. Stay in INIT until it is this channel's turn, INIT has lasted INIT_SETTLE_MS,
-              and with AIR_SNORE_TRIGGER = 1 also until this channel is snoring. */
-        if (i != active_ch) break;
+        /* 2. Stay in INIT until INIT has lasted INIT_SETTLE_MS and
+              - AIR_SNORE_TRIGGER = 1: no bladder is busy and the snore flags pick this channel
+                (re-checked on every reading until the cycle actually starts);
+              - AIR_SNORE_TRIGGER = 0: it is this channel's turn. */
         if ((uint32_t)(now - s->since) < INIT_SETTLE_MS) break;
 #if AIR_SNORE_TRIGGER
-        if (!s->snoring) break;
+        uint32_t want_ch;
+        SnoreTrigger trig;
+        if (bladder_busy) break;
+        if (!snore_request(&want_ch, &trig) || want_ch != i) break; // Will only proceed if snoring is detected
+#else
+        if (i != active_ch) break;
 #endif
 
         /* 3. Start inflating. At this moment:
@@ -366,7 +417,13 @@ static void channel_step(uint32_t i, uint32_t now) {
             s->target_raw = s->zero_for_init + s->drift + delta_raw;
             s->start_raw = s->status.raw_adc;
             set_inflate(i, now);
+#if AIR_SNORE_TRIGGER
+            bladder_busy = true;    // cleared when this channel enters INIT again
+            busy_ch = i;
+            busy_trigger = trig;    // fixed for this cycle: decides when HOLD ends
+#else
             active_started = true;
+#endif
         }
         break;
 
@@ -381,7 +438,7 @@ static void channel_step(uint32_t i, uint32_t now) {
     }
     case AIR_HOLD:
 #if AIR_SNORE_TRIGGER
-        if (!s->snoring) set_deflate(i, now);   // snoring stopped: deflate for inflate_ms
+        if (!trigger_still_snoring(busy_trigger)) set_deflate(i, now);  // snoring stopped: deflate for inflate_ms
 #endif                                          // timed mode: ends after HOLD_DURATION_MS, see AirControl_Update()
         break;
 
@@ -481,7 +538,9 @@ void AirControl_Update(void) {
 #endif
     }
 
+#if !AIR_SNORE_TRIGGER
     turn_update();
+#endif
 
     /* Log all channels on one line once per second over USB CDC. */
     static uint32_t last_log = 0;
@@ -536,7 +595,15 @@ void AirControl_Update(void) {
             used += (unsigned)n;
         }
         if (startup_step == STARTUP_DONE) {
+#if AIR_SNORE_TRIGGER
+            static const char *const trig_names[] = {"L", "R", "LR"};
+            int n = bladder_busy
+                ? snprintf(msg + used, sizeof(msg) - used, " | busy=Sensor%lu(%s)",
+                           (unsigned long)(busy_ch + 1U), trig_names[busy_trigger])
+                : snprintf(msg + used, sizeof(msg) - used, " | busy=-");
+#else
             int n = snprintf(msg + used, sizeof(msg) - used, " | turn=Sensor%lu", (unsigned long)(active_ch + 1U));
+#endif
             if (n < 0 || (unsigned)n >= sizeof(msg) - used) return;
             used += (unsigned)n;
         }
