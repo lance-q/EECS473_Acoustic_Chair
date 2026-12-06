@@ -28,6 +28,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "snore_monitor.h"
 // #include "microphone.h"
 // #include "snore_detector.h"
 /* USER CODE END Includes */
@@ -117,6 +118,14 @@ int main(void)
   AirSensor_Init();
   AirControl_Init();
 
+  // Route printf / ei_printf to USART2 without a heap-allocated buffer.
+  setvbuf(stdout, NULL, _IONBF, 0);
+
+  // Microphones + snore detector (starts the SAI DMA).
+  if (!SnoreMonitor_Init(&hsai_BlockA1)) {
+      Error_Handler();
+  }
+
   /* USER CODE END 2 */
 
   /* USER CODE BEGIN BSP */
@@ -129,12 +138,19 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+    // Feeds audio to the detector; prints one status line per second on USART2.
+    SnoreMonitor_Update();
 
-    // Snoring holds the bladder at 1.0 kPa; otherwise it returns to 0.9 kPa.
-    AirControl_SetSnoring(0, true);
-    AirControl_SetSnoring(1, true);
+    // Snore flags for the air control.Change once per second
+    // inside SnoreMonitor_Update(); each side holds for SNORE_RELEASE_MS
+    // after its last snore, and a centred snore sets both sides.
+    bool snoring = SnoreMonitor_IsSnoring();
+    bool left_snoring = SnoreMonitor_IsLeftSnoring();
+    bool right_snoring = SnoreMonitor_IsRightSnoring();
 
-    AirControl_Update();
+    // TODO: pass to the air control
+  
+
     
     /* USER CODE END WHILE */
 
@@ -337,14 +353,17 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin|HX710_CLK_3_Pin|HX710_CLK_2_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin|HX710_CLK_3_Pin|HX710_CLK_2_Pin
+                          |GPIO_PIN_15, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, HX710_CLK_Pin|DEFLATE_VALVE_2_CTRL_Pin|VALVE_3_CTRL_Pin|DEFLATE_VALVE_3_CTRL_Pin
                           |VALVE_2_CTRL_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : VALVE_CTRL_Pin DEFLATE_VALVE_CTRL_Pin HX710_CLK_3_Pin HX710_CLK_2_Pin */
-  GPIO_InitStruct.Pin = VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin|HX710_CLK_3_Pin|HX710_CLK_2_Pin;
+  /*Configure GPIO pins : VALVE_CTRL_Pin DEFLATE_VALVE_CTRL_Pin HX710_CLK_3_Pin HX710_CLK_2_Pin
+                           PA15 */
+  GPIO_InitStruct.Pin = VALVE_CTRL_Pin|DEFLATE_VALVE_CTRL_Pin|HX710_CLK_3_Pin|HX710_CLK_2_Pin
+                          |GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
