@@ -141,9 +141,9 @@ int main(void)
     // Feeds audio to the detector; prints one status line per second on USART2.
     SnoreMonitor_Update();
 
-    // Snore flags for the air control.Change once per second
-    // inside SnoreMonitor_Update(); each side holds for SNORE_RELEASE_MS
-    // after its last snore, and a centred snore sets both sides.
+    // Snore flags for the air control. Change once per second inside SnoreMonitor_Update():
+    // a side turns on after SNORE_CONFIRM_SEGMENTS separate snores within SNORE_CONFIRM_WINDOW_S
+    // seconds, holds for SNORE_RELEASE_MS after its last snore, and a centred snore counts for both sides.
     bool left = SnoreMonitor_IsLeftSnoring();
     bool right = SnoreMonitor_IsRightSnoring();
 

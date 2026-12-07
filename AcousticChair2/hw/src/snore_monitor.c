@@ -44,16 +44,49 @@ static uint32_t last_print = 0;
 /* Which side a snore in this second came from. */
 typedef enum { SIDE_NONE, SIDE_LEFT, SIDE_RIGHT, SIDE_BOTH } SnoreSide;
 
-/* Per-side snore hold: a side stays active until SNORE_RELEASE_MS after
-   the last snore localized to it. */
+#if SNORE_CONFIRM_WINDOW_S < 1U || SNORE_CONFIRM_WINDOW_S > 15U
+#error "SNORE_CONFIRM_WINDOW_S must be 1..15 (history is a 16-bit word)."
+#endif
+/* history keeps one more bit than the window, to tell whether the oldest
+   second of the window starts a segment or continues an older one. */
+#define SNORE_WINDOW_MASK  ((1U << SNORE_CONFIRM_WINDOW_S) - 1U)
+#define SNORE_HISTORY_MASK ((1U << (SNORE_CONFIRM_WINDOW_S + 1U)) - 1U)
+
+/* Per-side snore state.
+   Off -> on:  SNORE_CONFIRM_SEGMENTS separate snore segments in the last
+               SNORE_CONFIRM_WINDOW_S seconds.
+   On -> off:  SNORE_RELEASE_MS after the last snoring second of that side. */
 typedef struct {
     uint32_t last_snore_ms;
-    bool heard;
+    uint16_t history;       /* bit k = this side snored k seconds ago (bit 0 = this second) */
     bool active;
 } SideState;
 
 static SideState left_side;
 static SideState right_side;
+
+/* Number of separate snore segments in the window: a snoring second whose
+   previous second was not snoring starts a segment. */
+static uint32_t snore_segments(uint16_t history)
+{
+    uint32_t starts = (uint32_t)(history & ~(history >> 1)) & SNORE_WINDOW_MASK;
+    uint32_t n = 0;
+    while (starts != 0U) {
+        starts &= starts - 1U;
+        n++;
+    }
+    return n;
+}
+
+/* Restart the detector after an error or an audio gap. The per-side history
+   is cleared as well, so a side needs new snores before it can turn on.
+   A side that is already on keeps its SNORE_RELEASE_MS hold. */
+static void restart_detector(void)
+{
+    snore_detector_reset();
+    left_side.history = 0U;
+    right_side.history = 0U;
+}
 
 /* Last second's calibrated microphone powers and side, for the status line. */
 static float left_power = 0.0f;
@@ -119,7 +152,7 @@ static void feed_detector(size_t n)
     } else if (status == SNORE_ERROR) {
         stats.errors++;
         last_snore_error = snore_detector_last_error();
-        snore_detector_reset();
+        restart_detector();
     }
 }
 
@@ -144,7 +177,7 @@ static void process_audio(void)
     uint32_t dropped = mic.ring_dropped_blocks;
     if (dropped != last_dropped) {
         last_dropped = dropped;
-        snore_detector_reset();
+        restart_detector();
     }
 
     if (count == 0U) {
@@ -200,15 +233,22 @@ static SnoreSide louder_side(void)
 
 static void side_update(SideState *side, bool snored, uint32_t now)
 {
+    side->history = (uint16_t)(((uint32_t)side->history << 1 | (snored ? 1U : 0U)) & SNORE_HISTORY_MASK);
     if (snored) {
         side->last_snore_ms = now;
-        side->heard = true;
     }
-    side->active = side->heard && (now - side->last_snore_ms) < SNORE_RELEASE_MS;
+
+    if (side->active) {
+        /* On: stays on until SNORE_RELEASE_MS after the last snoring second. */
+        side->active = (now - side->last_snore_ms) < SNORE_RELEASE_MS;
+    } else {
+        /* Off: needs enough separate snore segments in the window (a single noise is not enough). */
+        side->active = snored && snore_segments(side->history) >= SNORE_CONFIRM_SEGMENTS;
+    }
 }
 
 /* Once per second: decide whether this second had a snore, which side it
-   came from, and apply each side's hold. Returns whether a snore was heard. */
+   came from, and update each side's on/off state. Returns whether a snore was heard. */
 static bool update_snore_state(uint32_t now)
 {
     bool snoring = (stats.predictions > 0U && stats.max_score >= SNORE_THRESHOLD);
@@ -265,7 +305,7 @@ static void print_status(bool snoring)
     int n = snprintf(
         msg,
         sizeof(status_msg),
-        "%s score=%3d%% max=%3d%% pred=%lu L=%lu R=%lu side=%s in=%s "
+        "%s score=%3d%% max=%3d%% pred=%lu L=%lu R=%lu side=%s in=%s segL=%lu segR=%lu "
         "peak=%ld samples=%lu feed=%lums ring=%lu drop=%lu "
         "err=%lu/%d sai=%08lX headroom=%lu\r\n",
         snoring ? "SNORING " : "-       ",
@@ -276,6 +316,8 @@ static void print_status(bool snoring)
         (unsigned long)right_power,
         side_name(last_side),
         side_name(feed_side()),
+        (unsigned long)snore_segments(left_side.history),
+        (unsigned long)snore_segments(right_side.history),
         (long)stats.peak,
         (unsigned long)stats.samples,
         (unsigned long)stats.worst_feed_ms,
@@ -325,7 +367,7 @@ void SnoreMonitor_Update(void)
     }
 }
 
-/* Either side is snoring (with each side's SNORE_RELEASE_MS hold). */
+/* Either side is snoring (confirmed by SNORE_CONFIRM_SEGMENTS, held for SNORE_RELEASE_MS). */
 bool SnoreMonitor_IsSnoring(void)
 {
     return left_side.active || right_side.active;
