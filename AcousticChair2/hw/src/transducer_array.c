@@ -541,6 +541,7 @@ HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[RESPIRATIO
         configs[i].duration_ms > RESPIRATION_MAX_ZONE_MS) return HAL_ERROR;
   for (uint32_t i = 0; i < RESPIRATION_ZONE_COUNT; i++) respiration_configs[i] = configs[i];
   if (respiration_active) return HAL_OK;
+  Guide_Stop();
   TransducerArray_StopAll();
   respiration_cycles = cycles;
   respiration_completed = respiration_zone = 0;
@@ -554,6 +555,7 @@ HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[RESPIRATIO
 void Respiration_Stop(void)
 {
   respiration_active = false;
+  Guide_Stop();
   TransducerArray_StopAll();
 }
 
@@ -614,6 +616,132 @@ void Respiration_Poll(void)
   respiration_zone++;
 }
 
+
+/* The guide changes only amplitude envelopes in main context. The working
+ * timer, DDS carrier, DMA transfers and DAC encoder remain shared by all modes. */
+#define GUIDE_LEASE_MS 1500U
+#define GUIDE_FRAME_MS 20U
+static bool guide_active, guide_reverse;
+static uint32_t guide_period, guide_inhale, guide_percent;
+static uint32_t guide_phase, guide_updated, guide_renewed, guide_rendered, guide_started;
+
+/**
+ * @brief Validate guide limits before changing playback.
+ * @param period Cycle duration in milliseconds.
+ * @param inhale Upwards portion of the cycle in percent.
+ * @param percent Intensity as a percent of the default amplitude.
+ * @return true if every argument is supported; false otherwise.
+ */
+static bool Guide_Valid(uint32_t period, uint32_t inhale, uint32_t percent)
+{
+  return period >= 1500U && period <= 12000U && inhale >= 30U &&
+         inhale <= 60U && percent <= 100U;
+}
+
+bool Guide_IsActive(void)
+{
+  return guide_active && (HAL_GetTick() - guide_renewed < GUIDE_LEASE_MS);
+}
+
+void Guide_Stop(void)
+{
+  if (!guide_active) return;
+  guide_active = false;
+  TransducerArray_StopAll();
+}
+
+/**
+ * @brief Advance the breathing phase independently of communication cadence.
+ * @param now Current HAL millisecond tick (unsigned wrap is supported).
+ * @return None (void).
+ */
+static void Guide_Advance(uint32_t now)
+{
+  guide_phase = (guide_phase +
+      (uint64_t)(now - guide_updated) * 1000000U / guide_period) % 1000000U;
+  guide_updated = now;
+}
+
+HAL_StatusTypeDef Guide_Start(uint32_t frequency_hz, uint32_t percent,
+                              uint32_t period_ms, uint32_t inhale_percent,
+                              bool reverse, uint32_t phase_milli)
+{
+  if (!initialized || TRANSDUCER_COUNT < 2U || !Guide_Valid(period_ms, inhale_percent, percent) ||
+      frequency_hz == 0U || frequency_hz > TRANSDUCER_MAX_FREQUENCY_HZ || phase_milli > 999U)
+    return HAL_ERROR;
+  Respiration_Stop();
+  TransducerPlayConfig configs[TRANSDUCER_COUNT];
+  for (uint32_t i = 0U; i < TRANSDUCER_COUNT; i++)
+    configs[i] = (TransducerPlayConfig){.frequency_hz = frequency_hz,
+        .duration_ms = TRANSDUCER_DURATION_CONTINUOUS, .amplitude = 0U};
+  if (TransducerArray_PlayOnly(configs, TRANSDUCER_CHANNEL_MASK_ALL) != HAL_OK)
+    return HAL_ERROR;
+  guide_period = period_ms;
+  guide_inhale = inhale_percent;
+  guide_percent = percent;
+  guide_phase = phase_milli * 1000U;
+  guide_reverse = reverse;
+  guide_started = guide_updated = guide_renewed = guide_rendered = HAL_GetTick();
+  guide_active = true;
+  return HAL_OK;
+}
+
+HAL_StatusTypeDef Guide_Update(uint32_t period_ms, uint32_t inhale_percent,
+                               uint32_t percent, uint32_t phase_milli)
+{
+  if (!Guide_Valid(period_ms, inhale_percent, percent) || phase_milli > 1000U)
+    return HAL_ERROR;
+  if (!Guide_IsActive()) { Guide_Stop(); return HAL_ERROR; }
+  uint32_t now = HAL_GetTick();
+  Guide_Advance(now);
+  if (phase_milli != 1000U)
+  {
+    int32_t error = (int32_t)(phase_milli * 1000U) - (int32_t)guide_phase;
+    if (error > 500000) error -= 1000000;
+    if (error < -500000) error += 1000000;
+    error /= 4;
+    if (error > 20000) error = 20000;
+    if (error < -20000) error = -20000;
+    guide_phase = (guide_phase + 1000000 + error) % 1000000;
+  }
+  guide_period = period_ms;
+  guide_inhale = inhale_percent;
+  guide_percent = percent;
+  guide_renewed = now;
+  return HAL_OK;
+}
+
+void Guide_Poll(void)
+{
+  if (!guide_active) return;
+  uint32_t now = HAL_GetTick();
+  if (!Guide_IsActive()) { Guide_Stop(); return; }
+  if (now - guide_rendered < GUIDE_FRAME_MS) return;
+  guide_rendered = now;
+  Guide_Advance(now);
+  uint32_t split = guide_inhale * 10000U;
+  uint32_t progress = guide_phase < split ?
+      (uint64_t)guide_phase * 1000000U / split :
+      (uint64_t)(1000000U - guide_phase) * 1000000U / (1000000U - split);
+  /* Smooth the spatial motion at the top/bottom using cubic smoothstep. */
+  uint64_t p = progress;
+  progress = p * p / 1000000U * (3000000U - 2U * p) / 1000000U;
+  uint32_t position = progress * (TRANSDUCER_COUNT - 1U);
+  uint32_t lower = position / 1000000U;
+  uint32_t fraction = position % 1000000U;
+  uint32_t amplitude = guide_percent * TRANSDUCER_DEFAULT_AMPLITUDE / 100U;
+  /* One second initial fade; linear crossfades keep summed amplitudes bounded. */
+  if (now - guide_started < 1000U) amplitude = amplitude * (now - guide_started) / 1000U;
+  for (uint32_t i = 0U; i < TRANSDUCER_COUNT; i++)
+  {
+    uint32_t weight = i == lower ? 1000000U - fraction :
+                      (i == lower + 1U ? fraction : 0U);
+    uint32_t channel = guide_reverse ? TRANSDUCER_COUNT - 1U - i : i;
+    if (TransducerArray_SetAmplitude(channel,
+        (uint16_t)((uint64_t)amplitude * weight / 1000000U), GUIDE_FRAME_MS) != HAL_OK)
+    { Guide_Stop(); return; }
+  }
+}
 
 void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim)
 {

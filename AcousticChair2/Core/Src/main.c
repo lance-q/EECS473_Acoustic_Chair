@@ -188,6 +188,7 @@ int main(void)
     /* USER CODE BEGIN 3 */
     LaptopSerial_Poll();
     Respiration_Poll();
+    Guide_Poll();
   }
   /* USER CODE END 3 */
 }

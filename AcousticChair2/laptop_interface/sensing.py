@@ -7,7 +7,7 @@ from collections import deque
 
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QGroupBox, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QFileDialog
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
@@ -83,6 +83,8 @@ class SensingPanel(QGroupBox):
     """FSR panel: recording buttons on the left; the live breathing rates (FFT of the
     last 20 s, and counting merged breaths over 30 s) at the top right; a plot of both
     filtered signals with the MCU's peaks and, with show_raw, each raw signal below."""
+
+    rate_ready = Signal(object)
 
     def __init__(self, parent=None, show_raw=False):
         super().__init__("Sensing · dual FSR waveforms and breathing rate", parent)
@@ -208,6 +210,7 @@ class SensingPanel(QGroupBox):
             return
         # No sensor data: show -- at once. Otherwise the estimator may hold a value (gray).
         rate = None if stale else self.live_rate.update(self.record)
+        self.rate_ready.emit(rate)
         bpm = None if rate is None else rate.bpm
         self.rate_label.setText(f"Rate (FFT, {RATE_WINDOW_S:.0f} s): " +
                                 ("-- /min" if bpm is None else f"{bpm:.1f} /min"))

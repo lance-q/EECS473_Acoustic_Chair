@@ -135,6 +135,41 @@ HAL_StatusTypeDef respiration_loop(const TransducerPlayConfig configs[RESPIRATIO
 void Respiration_Poll(void);
 void Respiration_Stop(void);
 
+/**
+ * @brief Start a moving, overlapping vibration across all configured outputs.
+ * @param frequency_hz Carrier frequency in 1..TRANSDUCER_MAX_FREQUENCY_HZ.
+ * @param percent Peak intensity, 0..100 of TRANSDUCER_DEFAULT_AMPLITUDE.
+ * @param period_ms Breathing cycle duration, 1500..12000 ms.
+ * @param inhale_percent Portion of the cycle spent moving upwards, 30..60.
+ * @param reverse true if the highest numbered output is physically lowest.
+ * @param phase_milli Initial breathing phase, 0..999 (0 = start inhalation).
+ * @return HAL_OK if accepted; HAL_ERROR for invalid input or an unavailable array.
+ * @note Main context only. At least two outputs are required. Call Guide_Poll
+ *   continuously; Guide_Update must renew the 1500 ms lease to keep playing.
+ */
+HAL_StatusTypeDef Guide_Start(uint32_t frequency_hz, uint32_t percent,
+                              uint32_t period_ms, uint32_t inhale_percent,
+                              bool reverse, uint32_t phase_milli);
+
+/**
+ * @brief Smoothly update the guide and renew its communication lease.
+ * @param period_ms Breathing cycle duration, 1500..12000 ms.
+ * @param inhale_percent Upwards portion of the cycle, 30..60 percent.
+ * @param percent Peak intensity, 0..100 of the default amplitude.
+ * @param phase_milli Desired phase, 0..999; 1000 preserves the current phase.
+ * @return HAL_OK if accepted; HAL_ERROR if invalid, stopped, or lease expired.
+ * @note Phase corrections are limited to 2 percent of one cycle per update.
+ */
+HAL_StatusTypeDef Guide_Update(uint32_t period_ms, uint32_t inhale_percent,
+                               uint32_t percent, uint32_t phase_milli);
+
+/** @brief Stop guidance with the existing soft release. No arguments or return value. */
+void Guide_Stop(void);
+/** @brief Advance spatial envelopes and enforce the lease in main. No arguments or return value. */
+void Guide_Poll(void);
+/** @brief Return true only while guidance owns the array and its lease is valid. */
+bool Guide_IsActive(void);
+
 /* Generate and send the next sample frame from the sample-timer ISR. */
 void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim);
 

@@ -113,6 +113,11 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
   if (!settings_ready) LaptopCommands_Init();
   count = SplitFields(line, fields, sizeof(fields) / sizeof(fields[0]));
   if (count == 0U) return;
+  if ((count == 1U) && (strcmp(fields[0], "GUIDE_INFO") == 0))
+  {
+    snprintf(reply, reply_size, "GUIDE_INFO,1,1500\n");
+    return;
+  }
   if ((count == 1U) && (strcmp(fields[0], "INFO") == 0))
   {
     snprintf(reply, reply_size, "INFO,%lu,%lu,%lu,%u\n",
@@ -140,6 +145,31 @@ void LaptopCommands_Execute(char *line, char *reply, size_t reply_size)
   if (count < 2U) return;
   for (size_t i = 1U; i < count; i++)
     if (!ParseUnsigned(fields[i], &values[i - 1U])) return;
+
+  /* Independent capability probe leaves the existing INFO format compatible.
+   * GUIDE_START,freq,percent,period_ms,inhale_percent,reverse,phase_milli
+   * GUIDE_UPDATE,period_ms,inhale_percent,percent,phase_milli (1000 = no correction) */
+  if ((count == 7U) && (strcmp(fields[0], "GUIDE_START") == 0))
+  {
+    if (values[4] > 1U) return;
+    result = Guide_Start(values[0], values[1], values[2], values[3], values[4] != 0U, values[5]);
+    snprintf(reply, reply_size, result == HAL_OK ? "GUIDE,ACTIVE\n" : "ERR guide\n");
+    return;
+  }
+  if ((count == 5U) && (strcmp(fields[0], "GUIDE_UPDATE") == 0))
+  {
+    result = Guide_Update(values[0], values[1], values[2], values[3]);
+    snprintf(reply, reply_size, result == HAL_OK ? "GUIDE,ACTIVE\n" : "ERR guide\n");
+    return;
+  }
+
+  /* A running guide owns the whole array. Explicit starts/stops below switch
+   * modes; stale manual setting packets cannot override its envelopes. */
+  if (Guide_IsActive() && strcmp(fields[0], "SET_ZONE") == 0)
+  {
+    snprintf(reply, reply_size, "ERR guide owns outputs\n");
+    return;
+  }
 
   /* RESP_START,<freq,amp%,ms> x RESPIRATION_ZONE_COUNT, ordered A-D.
    * amp% is 0..100 of the default code; ms is the whole fade-in + fade-out. */

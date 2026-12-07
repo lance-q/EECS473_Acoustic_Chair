@@ -28,6 +28,7 @@ class RespirationTestWindow(MainWindow):
         # The test only needs the loop; removing the manual tab also makes the
         # controls compact enough to leave more room for the plots.
         self.pages.removeTab(self.pages.indexOf(self.controls))
+        self.pages.removeTab(self.pages.indexOf(self.closed_loop))
 
 
 def main():

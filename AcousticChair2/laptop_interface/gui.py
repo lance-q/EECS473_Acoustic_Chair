@@ -10,6 +10,7 @@ from .protocol import parse_device_info, parse_device_state, start_all
 from .serial_comm import SerialWorker, available_ports
 from .transducer_control import ZonePanel
 from .sensing import SensingPanel
+from .closed_loop_panel import ClosedLoopPanel
 
 
 class MainWindow(QMainWindow):
@@ -20,6 +21,7 @@ class MainWindow(QMainWindow):
         self.worker = None
         self.online = False
         self.device_info = None
+        self.guide_supported = False
         self.command_error = ""
         self.frequency_min = frequency_min
         self.frequency_max = frequency_max
@@ -77,9 +79,8 @@ class MainWindow(QMainWindow):
         controls_layout.addLayout(buttons)
         self.command_status = QLabel("Connect to read the device's transducer count and limits.")
         self.command_status.setWordWrap(True)
-        controls_layout.addWidget(self.command_status)
         self.pages = QTabWidget()
-        self.pages.addTab(self.controls, "Manual control")
+        self.pages.addTab(self.controls, "Manual Test")
         self.respiration = QWidget()
         grid = QGridLayout(self.respiration)
         grid.addWidget(QLabel("A -> B -> C -> D -> C -> B -> A; each zone fades in over the first half of its "
@@ -120,9 +121,14 @@ class MainWindow(QMainWindow):
         stop = QPushButton("Stop loop")
         stop.clicked.connect(lambda: self.send_commands(["STOP_ALL"]))
         grid.addWidget(stop, 7, 4, 1, 3)
-        self.pages.addTab(self.respiration, "Respiration loop")
+        self.pages.addTab(self.respiration, "Preset Loop")
+        self.closed_loop = ClosedLoopPanel(self)
+        self.closed_loop.commands.connect(self.send_guidance_commands)
+        self.pages.addTab(self.closed_loop, "Closed-Loop Guidance")
         layout.addWidget(self.pages)
+        layout.addWidget(self.command_status)
         self.sensing = SensingPanel(self, show_raw=show_raw)
+        self.sensing.rate_ready.connect(self.closed_loop.receive_rate)
         layout.addWidget(self.sensing)
         self.refresh_ports()
         self.update_controls()
@@ -130,6 +136,23 @@ class MainWindow(QMainWindow):
         self.handshake_timer.setSingleShot(True)
         self.handshake_timer.setInterval(3000)
         self.handshake_timer.timeout.connect(self.handshake_timeout)
+        self.pages.currentChanged.connect(self.mode_changed)
+
+    def mode_changed(self, index):
+        """A tab switch explicitly releases ownership; no mode restarts itself."""
+        self.closed_loop.cancel("Mode changed")
+        for zone in self.zones:
+            zone.cancel_pending_settings()
+        if self.online:
+            self.send_commands(["STOP_ALL"])
+
+    def send_guidance_commands(self, commands):
+        """Send controller traffic without treating its own learning stop as cancellation."""
+        self._guidance_sending = True
+        try:
+            self.send_commands(commands)
+        finally:
+            self._guidance_sending = False
 
     def configure_zones(self, count, minimum, maximum):
         if count != len(self.zones):
@@ -162,6 +185,14 @@ class MainWindow(QMainWindow):
     def device_message(self, line):
         if not self.online:
             return
+        if line.startswith("GUIDE_INFO,"):
+            self.guide_supported = line == "GUIDE_INFO,1,1500"
+            self.update_controls()
+            return
+        if line.startswith("GUIDE,") or line.startswith("ERR guide"):
+            self.closed_loop.device_message(line)
+            if line.startswith("GUIDE,"):
+                return
         if line.startswith("INFO,"):
             try:
                 info = parse_device_info(line)
@@ -174,6 +205,7 @@ class MainWindow(QMainWindow):
             self.handshake_timer.stop()
             self.command_status.setText(f"Ready · {info.transducer_count} transducers · up to {maximum} Hz")
             self.update_controls()
+            self.send_commands(["GUIDE_INFO"])
         elif line.startswith("STATE,"):
             try:
                 count, mask = parse_device_state(line)
@@ -221,6 +253,10 @@ class MainWindow(QMainWindow):
                                  (self.simulation.isChecked() or self.device_info is not None))
         ready = self.online and not self.simulation.isChecked()
         self.respiration.setEnabled(ready and self.device_info is not None and len(self.zones) >= 4)
+        self.closed_loop.configure(ready and self.device_info is not None,
+                                   self.guide_supported, len(self.zones),
+                                   min(self.frequency_max, self.device_info.max_frequency_hz)
+                                   if self.device_info else self.frequency_max)
         if self.device_info:
             maximum = min(self.frequency_max, self.device_info.max_frequency_hz)
             for fields, sliders in zip(self.respiration_fields, self.respiration_sliders):
@@ -237,6 +273,7 @@ class MainWindow(QMainWindow):
             self.disconnect_device()
             return
         self.device_info = None
+        self.guide_supported = False
         self.sensing.reset()
         self.command_error = ""
         if self.simulation.isChecked():
@@ -272,6 +309,8 @@ class MainWindow(QMainWindow):
         self.online = False
         self.sensing.reset()
         self.device_info = None
+        self.guide_supported = False
+        self.closed_loop.cancel("Disconnected")
         for zone in self.zones:
             zone.cancel_pending_settings()
             zone.set_running(False)
@@ -302,6 +341,12 @@ class MainWindow(QMainWindow):
             return
         simulated = self.simulation.isChecked()
         actions = {command.split(",")[0] for command in commands}
+        if not getattr(self, "_guidance_sending", False) and actions & {
+                "STOP_ALL", "START", "STOP", "START_ALL", "RESP_START", "SET_ZONE"}:
+            self.closed_loop.cancel("Manual control requested")
+        if actions & {"GUIDE_START", "GUIDE_UPDATE"} and (
+                simulated or self.device_info is None or not self.guide_supported):
+            return
         if not simulated and self.device_info is None and actions & {"SET_ZONE", "START", "START_ALL"}:
             return
         self.command_error = ""
@@ -336,6 +381,7 @@ class MainWindow(QMainWindow):
     def receive_sensor(self, row):
         if self.online and not self.simulation.isChecked():
             self.sensing.receive(row)
+            self.closed_loop.receive(row)
 
     def shutdown(self):
         """Finish conversion/serial threads and callbacks before Qt teardown."""
@@ -345,6 +391,7 @@ class MainWindow(QMainWindow):
         self.closing = True
         self.online = False
         self.handshake_timer.stop()
+        self.closed_loop.shutdown()
         self.sensing.shutdown()
         for panel in self.zones:
             panel.cancel_pending_settings()
