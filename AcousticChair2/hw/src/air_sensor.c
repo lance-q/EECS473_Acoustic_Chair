@@ -25,17 +25,32 @@ static const Pins pins[AIR_CHANNELS] = {
      HX710_DATA_3_Pin,HX710_CLK_3_Pin,VALVE_3_CTRL_Pin,DEFLATE_VALVE_3_CTRL_Pin,HX710_ATM_RAW_3,HX710_COUNTS_PER_PA_3}
 };
 
-/* Pump phases of INFLATE, DEFLATE and ABORT:
-   PH_LEAD   pump on, valves closed, for PUMP_LEAD_MS
-   PH_VALVE  pump on, valve open (INFLATE: until target; DEFLATE / ABORT: for their time)
-   PH_TRAIL  pump on, valves closed, for PUMP_TRAIL_MS, then the next state
-   PH_NONE   pump off (all other states, and an ABORT with nothing to let out) */
-typedef enum { PH_NONE, PH_LEAD, PH_VALVE, PH_TRAIL } PumpPhase;
+#if AIR_CHANNELS < 3
+#error "The snore channel map uses channels 0 and 2."
+#endif
+#if HEAD_SENSOR_CH >= AIR_CHANNELS || HEAD_SENSOR_CH == 0 || HEAD_SENSOR_CH == 2
+#error "HEAD_SENSOR_CH must be a channel that is never inflated (not 0 or 2)."
+#endif
+#if HEAD_LIFT_WINDOW_MS > 3000U
+#error "HEAD_LIFT_WINDOW_MS is limited by HEAD_HIST_LEN (about 3 s of readings)."
+#endif
+
+/* Phases inside a state:
+   INFLATE:         PH_LEAD  inflate pump on, valve closed, for PUMP_LEAD_MS
+                    PH_VALVE inflate valve open until the target
+                    PH_TRAIL valve closed, pump still on, for PUMP_TRAIL_MS, then HOLD
+   DEFLATE / ABORT: PH_WAIT  valve closed, waiting for its turn on the deflate pump
+                    PH_VALVE deflate valve open for deflate_ms, then STABILIZE
+   PH_NONE:         every other state */
+typedef enum { PH_NONE, PH_LEAD, PH_VALVE, PH_TRAIL, PH_WAIT } Phase;
+
+// Side(s) that started a channel's levels; decides which snoring adds a level.
+typedef enum { TRIG_LEFT, TRIG_RIGHT, TRIG_BOTH } SnoreTrigger;
 
 typedef struct {
-    AirStatus status;
+    AirStatus status;       // raw, kPa, state, fault, level, inflate_total_ms
     uint32_t since;         // time (HAL_GetTick) when the current state was entered
-    PumpPhase phase;        // pump phase within INFLATE / DEFLATE / ABORT
+    Phase phase;            // phase inside INFLATE / DEFLATE / ABORT
     uint32_t phase_since;   // time the current phase began
     uint32_t last_read;     // last time it successfully read HX710
 
@@ -43,47 +58,44 @@ typedef struct {
     int32_t startup_ref_raw;
     bool startup_ref_ok;
 
-    // INIT: raw baseline (the "0") taken each time the channel enters INIT.
-    int32_t zero_for_init;  // averaged raw value, valid once zero_ready is true
-    int64_t zero_sum;       // sum of the raw samples collected so far
-    uint32_t zero_n;        // number of raw samples collected so far
-    bool zero_ready;        // baseline recorded for this INIT
+    // INIT: a reading has arrived since the channel entered INIT (level 1 starts from it).
+    bool init_read;
+
+    // Levels: set when level 1 starts, valid while level > 0.
+    SnoreTrigger trigger;   // side(s) that started level 1
+    int32_t cap_raw;        // reading at the start of level 1 + TOTAL_MAX_RISE_KPA: no target above this
 
     // INFLATE: set at the moment INFLATE starts.
-    int32_t drift;          // raw - zero_for_init at that moment (how far the reading moved during INIT)
-    int32_t start_raw;      // raw at that moment; the INFLATE safety limit is measured from it
+    int32_t start_raw;      // raw at that moment; STEP_MAX_RISE_KPA is measured from it
     int32_t target_raw;     // INFLATE stops once raw reaches this
-    uint32_t inflate_ms;    // how long the last INFLATE took; DEFLATE lasts this long
-    uint32_t stabilize_ms;  // how long the current STABILIZE lasts
 
-    // ABORT: why the cycle was aborted and how long to deflate before INIT.
-    uint32_t abort_ms;
+    // DEFLATE / ABORT / STABILIZE
+    uint32_t deflate_ms;    // deflate valve time of the current DEFLATE / ABORT
+    uint32_t stabilize_ms;  // how long the current STABILIZE lasts
     const char *abort_why;  // "ABORT_TIMEOUT" or "ABORT_SENSOR", shown in the log
 } Channel;
 
-
-
 static Channel channels[AIR_CHANNELS];
 
-static float inflate_delta_kpa = INFLATE_DELTA_KPA;   // INFLATE target above the snore-time raw, adjustable
+static float inflate_step_kpa = INFLATE_STEP_KPA;   // pressure added per level, adjustable
 
-// Turn-taking after startup: only channels[active_ch] may leave INIT.
-static uint32_t active_ch = 0;
-static bool active_started = false;     // the active channel has left INIT during this turn
-
-#if AIR_SNORE_TRIGGER
-#if AIR_CHANNELS < 3
-#error "Snore-driven mode uses channels 0 and 2."
-#endif
-// Which side(s) started the running cycle; decides when its HOLD ends.
-typedef enum { TRIG_LEFT, TRIG_RIGHT, TRIG_BOTH } SnoreTrigger;
-
-static bool snore_left = false;         // latest snore flags, set by AirControl_SetSnoreSide()
+static bool snore_left = false;     // latest snore flags, set by AirControl_SetSnoreSide()
 static bool snore_right = false;
-static bool bladder_busy = false;       // a channel has left INIT and is not back in INIT yet
-static uint32_t busy_ch = 0;            // that channel (valid while bladder_busy)
-static SnoreTrigger busy_trigger = TRIG_LEFT;   // what started it; fixed until bladder_busy is cleared
-#endif
+static bool deflate_all = false;    // head lifted: deflating every inflated channel, no INFLATE
+static int32_t last_inflated = -1;  // channel that inflated last (queue order), -1 = none yet
+
+// Deflate pump of DEFLATE / ABORT, shared by all channels (the startup sequence drives it itself).
+typedef enum { DP_OFF, DP_LEAD, DP_RUN, DP_TRAIL } DeflatePump;
+static DeflatePump deflate_pump = DP_OFF;
+static uint32_t deflate_pump_since;     // time the current DP_LEAD / DP_TRAIL began
+
+// Head sensor (channel HEAD_SENSOR_CH): its readings of the last seconds, for the head-lift check.
+#define HEAD_HIST_LEN 32U               // ~3 s at 10 readings per second
+static int32_t head_hist_raw[HEAD_HIST_LEN];
+static uint32_t head_hist_t[HEAD_HIST_LEN];
+static uint32_t head_hist_n;            // valid entries
+static uint32_t head_hist_next;         // where the next entry goes
+static int32_t head_drop_max;           // largest drop seen since the last log line (raw counts)
 
 
 #if AIR_CALIBRATION_MODE
@@ -121,42 +133,40 @@ static void open_deflate(uint32_t i) { // only the deflate valve open
 }
 
 /*************************** per-channel state cycle **************************/
-/*              INIT -> INFLATE -> HOLD -> DEFLATE -> INIT -> ...             */
+/*   INIT -> INFLATE -> HOLD (-> INFLATE -> HOLD ...) -> DEFLATE -> STABILIZE -> INIT   */
 
-static void set_phase(uint32_t i, PumpPhase phase, uint32_t now) {
+static void set_phase(uint32_t i, Phase phase, uint32_t now) {
     channels[i].phase = phase;
     channels[i].phase_since = now;
 }
 
-static void set_init(uint32_t i, uint32_t now) { // set to AIR_INIT state, valves closed
+static void set_init(uint32_t i, uint32_t now) { // AIR_INIT: valves closed, level 0
     Channel *s = &channels[i];
     close_both(i);
     s->status.state = AIR_INIT;
     s->since = now;
     set_phase(i, PH_NONE, now);
-    s->zero_sum = 0;            // a new baseline is recorded on every entry to INIT
-    s->zero_n = 0;
-    s->zero_ready = false;
-#if AIR_SNORE_TRIGGER
-    if (bladder_busy && busy_ch == i) bladder_busy = false;    // its cycle is over: a new one may start
-#endif
+    s->init_read = false;       // wait for a fresh reading before level 1 may start
+    s->status.level = 0;
+    s->status.inflate_total_ms = 0;
+    s->abort_why = 0;
 }
 
-static void set_inflate(uint32_t i, uint32_t now) { // set to AIR_INFLATE: inflate pump first, valve after PUMP_LEAD_MS
+static void set_inflate(uint32_t i, uint32_t now) { // AIR_INFLATE: inflate pump first, valve after PUMP_LEAD_MS
     close_both(i);
     channels[i].status.state = AIR_INFLATE;
     channels[i].since = now;
     set_phase(i, PH_LEAD, now);
 }
 
-static void set_hold(uint32_t i, uint32_t now) { // set to AIR_HOLD state, valves closed, pump off
+static void set_hold(uint32_t i, uint32_t now) { // AIR_HOLD: valves closed, pump off
     close_both(i);
     channels[i].status.state = AIR_HOLD;
     channels[i].since = now;
     set_phase(i, PH_NONE, now);
 }
 
-static void set_stabilize(uint32_t i, uint32_t now, uint32_t ms) { // set to AIR_STABILIZE for ms, valves closed
+static void set_stabilize(uint32_t i, uint32_t now, uint32_t ms) { // AIR_STABILIZE for ms, valves closed
     close_both(i);
     channels[i].status.state = AIR_STABILIZE;
     channels[i].since = now;
@@ -164,75 +174,88 @@ static void set_stabilize(uint32_t i, uint32_t now, uint32_t ms) { // set to AIR
     set_phase(i, PH_NONE, now);
 }
 
-static void set_deflate(uint32_t i, uint32_t now) { // set to AIR_DEFLATE: deflate pump first, valve after PUMP_LEAD_MS
+/* Leave INFLATE / HOLD to let out everything this channel has put in: AIR_DEFLATE (head
+   lifted) or AIR_ABORT. A running inflation stops at once (valve closed, inflate pump off)
+   and its valve time so far is counted. The channel then waits (PH_WAIT) for its turn on
+   the deflate pump, see deflate_update(). */
+static void start_deflate(uint32_t i, uint32_t now, AirState state, const char *why) {
+    Channel *s = &channels[i];
+    if (s->status.state == AIR_INFLATE && s->phase == PH_VALVE) {
+        s->status.inflate_total_ms += now - s->phase_since;
+    }
     close_both(i);
-    channels[i].status.state = AIR_DEFLATE;
-    channels[i].since = now;
-    set_phase(i, PH_LEAD, now);
-}
-
-static void set_abort(uint32_t i, uint32_t now, uint32_t deflate_ms, const char *why) { // set to AIR_ABORT
-    Channel *s = &channels[i];
-    close_both(i);              // the deflate valve opens after the deflate pump lead
-    s->status.state = AIR_ABORT;
+    s->status.state = state;
     s->since = now;
-    s->abort_ms = deflate_limit(deflate_ms);
     s->abort_why = why;
-    set_phase(i, deflate_ms ? PH_LEAD : PH_NONE, now);  // nothing to let out: no pump, straight to INIT
-}
-
-/* DEFLATE / ABORT: deflate pump for PUMP_LEAD_MS -> deflate valve open for valve_ms ->
-   valve closed, pump on for PUMP_TRAIL_MS more. Returns true once all of it is done. */
-static bool pumped_deflate_step(uint32_t i, uint32_t now, uint32_t valve_ms) {
-    Channel *s = &channels[i];
-    uint32_t in_phase = now - s->phase_since;
-
-    switch (s->phase) {
-    case PH_LEAD:
-        if (in_phase >= PUMP_LEAD_MS) {
-            open_deflate(i);                // pump is running: open the valve
-            set_phase(i, PH_VALVE, now);
-        }
-        return false;
-    case PH_VALVE:
-        if (in_phase >= valve_ms) {
-            close_both(i);                  // let out enough: close the valve, pump keeps running
-            set_phase(i, PH_TRAIL, now);
-        }
-        return false;
-    case PH_TRAIL:
-        return in_phase >= PUMP_TRAIL_MS;   // pump off with the next state
-    case PH_NONE:
-    default:
-        return true;                        // nothing to let out
+    s->deflate_ms = deflate_limit(s->status.inflate_total_ms);
+    if (s->deflate_ms == 0U) {
+        set_stabilize(i, now, STABILIZE_MS);    // nothing went in: nothing to let out
+    } else {
+        set_phase(i, PH_WAIT, now);
     }
 }
 
-/* Sensor fault: let out what this cycle has put in so far, then INIT.
-   The deflate time is worked out from the state the fault happened in. */
+/* Sensor fault (only called after the startup sequence). */
 static void abort_on_fault(uint32_t i, uint32_t now) {
-    Channel *s = &channels[i];
-
-    switch (s->status.state) {
-    case AIR_INIT:      // nothing inflated in this cycle
-        set_abort(i, now, 0, "ABORT_SENSOR");
+    switch (channels[i].status.state) {
+    case AIR_INIT:      // no level yet: INIT starts again (waits for a fresh reading once the sensor is back)
+        set_init(i, now);
         break;
-    case AIR_INFLATE:   // let out what went in so far (inflate valve open time)
-        if (s->phase == PH_LEAD) s->inflate_ms = 0;                             // valve not opened yet
-        else if (s->phase == PH_VALVE) s->inflate_ms = now - s->phase_since;    // open so far
-        /* PH_TRAIL: inflate_ms already holds the whole inflation */
-        set_abort(i, now, s->inflate_ms, "ABORT_SENSOR");
+    case AIR_INFLATE:   // let out everything this channel has put in
+    case AIR_HOLD:
+        start_deflate(i, now, AIR_ABORT, "ABORT_SENSOR");
         break;
-    case AIR_HOLD:      // let out the whole last inflation
-        set_abort(i, now, s->inflate_ms, "ABORT_SENSOR");
+    case AIR_DEFLATE:   // ignored: DEFLATE / ABORT / STABILIZE are timed and finish as usual
+    case AIR_ABORT:     // (the fault stays flagged; INIT then waits for the sensor to recover)
+    case AIR_STABILIZE:
         break;
-    case AIR_DEFLATE:   // ignored: DEFLATE is timed and never looks at the sensor,
-        break;          // it finishes after inflate_ms as usual (fault stays flagged)
-    case AIR_ABORT:     // already letting air out
-        break;
-    case AIR_STABILIZE: // ignored: valves are closed and it only waits, it finishes as usual
-        break;          // (fault stays flagged; INIT then waits for the sensor to recover)
     }
+}
+
+/* Head lifted: every inflated channel deflates (one after another, see deflate_update()). */
+static void start_deflate_all(uint32_t now) {
+    deflate_all = true;
+    for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+        AirState st = channels[i].status.state;
+        if (channels[i].status.level > 0U && (st == AIR_INFLATE || st == AIR_HOLD)) {
+            start_deflate(i, now, AIR_DEFLATE, 0);
+        }
+    }
+}
+
+static void head_hist_clear(void) {
+    head_hist_n = 0;
+    head_hist_next = 0;
+}
+
+/* One new reading of the head sensor (after the startup sequence). Head lifted: the reading
+   is HEAD_LIFT_DROP_KPA below the highest reading of the last HEAD_LIFT_WINDOW_MS
+   -> every inflated channel deflates (only if one is inflated and no deflation is running). */
+static void head_lift_check(int32_t raw, uint32_t now) {
+    int32_t peak = raw;
+    for (uint32_t k = 0; k < head_hist_n; k++) {
+        if ((uint32_t)(now - head_hist_t[k]) > HEAD_LIFT_WINDOW_MS) continue;  // too old
+        if (head_hist_raw[k] > peak) peak = head_hist_raw[k];
+    }
+    int32_t drop = peak - raw;
+    if (drop > head_drop_max) head_drop_max = drop;
+
+    head_hist_raw[head_hist_next] = raw;
+    head_hist_t[head_hist_next] = now;
+    head_hist_next = (head_hist_next + 1U) % HEAD_HIST_LEN;
+    if (head_hist_n < HEAD_HIST_LEN) head_hist_n++;
+
+    if (drop < kpa_to_raw(HEAD_SENSOR_CH, HEAD_LIFT_DROP_KPA) || deflate_all) return;
+
+    bool inflated = false;
+    for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+        AirState st = channels[i].status.state;
+        if (channels[i].status.level > 0U && (st == AIR_INFLATE || st == AIR_HOLD)) inflated = true;
+    }
+    if (!inflated) return;          // nothing to let out
+
+    start_deflate_all(now);
+    head_hist_clear();              // a new window starts after the lift
 }
 
 /********************************** startup ***********************************/
@@ -319,23 +342,159 @@ static void startup_update(uint32_t now) {
     startup_since = now;
 }
 
-/* Pump outputs follow the startup step and the channels' pump phases. */
+/* Pump outputs follow the startup step, the inflating channel and the deflate pump state. */
 static void update_pumps(void) {
     bool in = startup_step == STARTUP_INFLATE_LEAD || startup_step == STARTUP_INFLATE ||
               startup_step == STARTUP_INFLATE_TRAIL;
     bool out = startup_step == STARTUP_DEFLATE_LEAD || startup_step == STARTUP_DEFLATE ||
-               startup_step == STARTUP_DEFLATE_TRAIL;
+               startup_step == STARTUP_DEFLATE_TRAIL || deflate_pump != DP_OFF;
 
     for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
-        const Channel *s = &channels[i];
-        if (s->phase == PH_NONE) continue;
-        if (s->status.state == AIR_INFLATE) in = true;
-        else if (s->status.state == AIR_DEFLATE || s->status.state == AIR_ABORT) out = true;
+        if (channels[i].status.state == AIR_INFLATE && channels[i].phase != PH_NONE) in = true;
     }
 
     HAL_GPIO_WritePin(INFLATE_PUMP_GPIO_Port, INFLATE_PUMP_Pin, in ? GPIO_PIN_SET : GPIO_PIN_RESET);
     HAL_GPIO_WritePin(DEFLATE_PUMP_GPIO_Port, DEFLATE_PUMP_Pin, out ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
+
+/************************** inflation: levels and queue *************************/
+
+/* Level 1: the snore flags pick channel 0 for left (alone or with right) and
+   channel 2 for right alone. */
+static bool snore_picks(uint32_t i, SnoreTrigger *trig) {
+    if (i == 0U && snore_left) {
+        *trig = snore_right ? TRIG_BOTH : TRIG_LEFT;
+        return true;
+    }
+    if (i == 2U && snore_right && !snore_left) {
+        *trig = TRIG_RIGHT;
+        return true;
+    }
+    return false;
+}
+
+/* Next level: the side(s) that started the channel still snore (LR: either side). */
+static bool trigger_snoring(SnoreTrigger trig) {
+    switch (trig) {
+    case TRIG_LEFT:  return snore_left;
+    case TRIG_RIGHT: return snore_right;
+    case TRIG_BOTH:  return snore_left || snore_right;
+    }
+    return false;
+}
+
+/* Whether channel i wants to INFLATE now: level 1 from INIT, or the next level from HOLD. */
+static bool wants_inflate(uint32_t i, uint32_t now, SnoreTrigger *trig) {
+    const Channel *s = &channels[i];
+    if (s->status.fault) return false;
+
+    switch (s->status.state) {
+    case AIR_INIT:
+        if (!s->init_read || (uint32_t)(now - s->since) < INIT_SETTLE_MS) return false;
+        return snore_picks(i, trig);
+    case AIR_HOLD:
+        if (s->status.level >= AIR_MAX_LEVEL) return false;
+        if ((uint32_t)(now - s->since) < HOLD_STEP_MS) return false;
+        if (s->status.raw_adc >= s->cap_raw) return false;     // already at the total cap
+        *trig = s->trigger;
+        return trigger_snoring(s->trigger);
+    default:
+        return false;
+    }
+}
+
+static void start_inflate(uint32_t i, uint32_t now, SnoreTrigger trig) {
+    Channel *s = &channels[i];
+    if (s->status.state == AIR_INIT) {      // level 1: lock the side(s), set the total cap
+        s->status.level = 0;
+        s->status.inflate_total_ms = 0;
+        s->trigger = trig;
+        s->cap_raw = s->status.raw_adc + kpa_to_raw(i, TOTAL_MAX_RISE_KPA);  // from the level-1 start reading
+    }
+    s->status.level++;
+    s->start_raw = s->status.raw_adc;       // the current reading is this level's zero
+    int32_t target = s->start_raw + kpa_to_raw(i, inflate_step_kpa);
+    s->target_raw = target < s->cap_raw ? target : s->cap_raw;
+    set_inflate(i, now);
+    last_inflated = (int32_t)i;
+}
+
+/* Only one channel inflates at a time. Of two waiting channels, the one that did not
+   inflate last goes first. Nothing inflates while every channel deflates (head lifted). */
+static void inflate_schedule(uint32_t now) {
+    if (deflate_all) return;
+    for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+        if (channels[i].status.state == AIR_INFLATE) return;
+    }
+
+    int32_t pick = -1;
+    SnoreTrigger pick_trig = TRIG_LEFT;
+    for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+        SnoreTrigger trig;
+        if (!wants_inflate(i, now, &trig)) continue;
+        if (pick < 0 || pick == last_inflated) {    // prefer a channel that did not inflate last
+            pick = (int32_t)i;
+            pick_trig = trig;
+        }
+    }
+    if (pick >= 0) start_inflate((uint32_t)pick, now, pick_trig);
+}
+
+/******************************* deflation queue *******************************/
+
+/* DEFLATE / ABORT channels: one deflate valve at a time, highest level first (same level:
+   lower channel first). The deflate pump runs PUMP_LEAD_MS before the first valve, stays on
+   between channels and runs PUMP_TRAIL_MS after the last valve closed. */
+static void deflate_update(uint32_t now) {
+    int32_t open_ch = -1;
+    int32_t next_ch = -1;
+
+    for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+        Channel *s = &channels[i];
+        if (s->status.state != AIR_DEFLATE && s->status.state != AIR_ABORT) continue;
+        if (s->phase == PH_VALVE) {
+            if ((uint32_t)(now - s->phase_since) >= s->deflate_ms) {
+                set_stabilize(i, now, STABILIZE_MS);    // let out its total: valve closed, let the reading settle
+            } else {
+                open_ch = (int32_t)i;
+            }
+        } else if (s->phase == PH_WAIT) {
+            if (next_ch < 0 || s->status.level > channels[next_ch].status.level) next_ch = (int32_t)i;
+        }
+    }
+    bool pending = open_ch >= 0 || next_ch >= 0;
+
+    switch (deflate_pump) {
+    case DP_OFF:
+        if (pending) {
+            deflate_pump = DP_LEAD;
+            deflate_pump_since = now;
+        }
+        break;
+    case DP_LEAD:
+        if (!pending) deflate_pump = DP_OFF;
+        else if ((uint32_t)(now - deflate_pump_since) >= PUMP_LEAD_MS) deflate_pump = DP_RUN;
+        break;
+    case DP_TRAIL:
+        if (pending) deflate_pump = DP_RUN;     // pump still on: go on with the new channel
+        else if ((uint32_t)(now - deflate_pump_since) >= PUMP_TRAIL_MS) deflate_pump = DP_OFF;
+        break;
+    case DP_RUN:
+        break;
+    }
+
+    if (deflate_pump == DP_RUN) {
+        if (open_ch < 0 && next_ch >= 0) {
+            open_deflate((uint32_t)next_ch);    // pump is running: open the next valve
+            set_phase((uint32_t)next_ch, PH_VALVE, now);
+        } else if (!pending) {
+            deflate_pump = DP_TRAIL;            // last valve closed: pump on PUMP_TRAIL_MS more
+            deflate_pump_since = now;
+        }
+    }
+}
+
+/********************************* HX710 reading ********************************/
 
 // return true if the 24-bit data in ith HX710 is ready and read that data
 static bool read_ready(uint32_t i, int32_t *raw) {
@@ -375,6 +534,38 @@ static float convert(uint32_t i, int32_t raw){
     channels[i].status.pressure_kpa=converted;
     return converted;
 }
+
+/* One new reading (s->status.raw_adc) for channel i.
+   Only called after startup and while the sensor is healthy. */
+static void channel_step(uint32_t i, uint32_t now) {
+    Channel *s = &channels[i];
+    int32_t raw = s->status.raw_adc;
+
+    switch (s->status.state) {
+    case AIR_INIT:
+        /* A fresh reading in this INIT: level 1 may start from it (see inflate_schedule()). */
+        s->init_read = true;
+        break;
+
+    case AIR_INFLATE: {
+        if (s->phase != PH_VALVE) break;    // pump lead / trail are timed, see AirControl_Update()
+        bool reached = raw >= s->target_raw;                                    // this level's target
+        bool too_high = raw - s->start_raw > kpa_to_raw(i, STEP_MAX_RISE_KPA);  // safety: rise during this INFLATE
+        if (reached || too_high) {
+            s->status.inflate_total_ms += now - s->phase_since;     // inflate valve time of this level
+            close_both(i);                  // valve closed, pump keeps running PUMP_TRAIL_MS, then HOLD
+            set_phase(i, PH_TRAIL, now);
+        }
+        break;
+    }
+    case AIR_HOLD:      // next level: inflate_schedule(); head lift: head_lift_check()
+    case AIR_DEFLATE:   // deflate_update()
+    case AIR_ABORT:     // deflate_update()
+    case AIR_STABILIZE: // ends after stabilize_ms, see AirControl_Update()
+        break;
+    }
+}
+
 /**************************** air_sensor interface ****************************/
 
 void AirSensor_Init(void) {
@@ -387,7 +578,7 @@ void AirSensor_Init(void) {
         HAL_GPIO_WritePin(pins[i].cp, pins[i].c, GPIO_PIN_RESET);
     }
 
-    // Pump MOSFET outputs (not in CubeMX): push-pull, off.
+    // Pump MOSFET outputs: push-pull, off (also set up by CubeMX; kept so the pumps never depend on it).
     HAL_GPIO_WritePin(INFLATE_PUMP_GPIO_Port, INFLATE_PUMP_Pin, GPIO_PIN_RESET);
     HAL_GPIO_WritePin(DEFLATE_PUMP_GPIO_Port, DEFLATE_PUMP_Pin, GPIO_PIN_RESET);
     GPIO_InitTypeDef gpio = {0};
@@ -399,35 +590,18 @@ void AirSensor_Init(void) {
     gpio.Pin = DEFLATE_PUMP_Pin;
     HAL_GPIO_Init(DEFLATE_PUMP_GPIO_Port, &gpio);
 }
-#if !AIR_SNORE_TRIGGER
-/* Timed mode: pass the turn on to the next channel once the active one has finished its
-   cycle (it is back in INIT), or right away if it cannot start one. */
-static void turn_update(void) {
-    if (startup_step != STARTUP_DONE) return;
-
-    const Channel *a = &channels[active_ch];
-    if (a->status.state != AIR_INIT) return;            // its cycle is still running
-
-    bool done = active_started;                         // left INIT and came back: cycle finished
-    bool cannot_start = a->status.fault != 0;           // sensor fault: would wait in INIT forever
-    if (done || cannot_start) {
-        active_ch = (active_ch + 1U) % AIR_CHANNELS;
-        active_started = false;
-    }
-}
-#endif
 
 void AirControl_Init(void) { // non-blocking: starts the startup sequence and returns
     memset(channels, 0, sizeof(channels));
-    active_ch = 0;
-    active_started = false;
     uint32_t now = HAL_GetTick();
 
-#if AIR_SNORE_TRIGGER
     snore_left = false;
     snore_right = false;
-    bladder_busy = false;
-#endif
+    deflate_all = false;
+    last_inflated = -1;
+    deflate_pump = DP_OFF;
+    head_hist_clear();
+    head_drop_max = 0;
 
     for(uint32_t i = 0; i < AIR_CHANNELS; i++) {
         channels[i].last_read = now;
@@ -447,122 +621,27 @@ bool AirControl_StartupDone(void) { // true once the startup sequence has finish
     return startup_step == STARTUP_DONE;
 }
 
-bool AirControl_SetInflateDelta(float kpa) { // used from the next snore detection on
-    if (!(kpa > 0.0f && kpa < MAX_RISE_KPA)) return false;
-    inflate_delta_kpa = kpa;
+bool AirControl_DeflatingAll(void) { // true from a head lift until every channel is back in INIT
+    return deflate_all;
+}
+
+bool AirControl_SetInflateStep(float kpa) { // used from the next INFLATE on
+    if (!(kpa > 0.0f && kpa < STEP_MAX_RISE_KPA)) return false;
+    inflate_step_kpa = kpa;
     return true;
 }
 
-float AirControl_GetInflateDelta(void) {
-    return inflate_delta_kpa;
+float AirControl_GetInflateStep(void) {
+    return inflate_step_kpa;
 }
 
-void AirControl_SetSnoreSide(bool left, bool right) { // latest snore flag of each side (with its hold)
-#if AIR_SNORE_TRIGGER
+void AirControl_SetSnoreSide(bool left, bool right) { // latest snore flag of each side (confirmed, held)
     snore_left = left;
     snore_right = right;
-#else
-    (void)left;
-    (void)right;
-#endif
 }
-
-#if AIR_SNORE_TRIGGER
-/* Channel a new cycle would use for the current snore flags, and what starts it:
-   left only -> 0, right only -> 2, both -> 0. False if no side is snoring. */
-static bool snore_request(uint32_t *ch, SnoreTrigger *trig) {
-    if (snore_left && snore_right) { *ch = 0U; *trig = TRIG_BOTH;  return true; }
-    if (snore_left)                { *ch = 0U; *trig = TRIG_LEFT;  return true; }
-    if (snore_right)               { *ch = 2U; *trig = TRIG_RIGHT; return true; }
-    return false;
-}
-
-/* HOLD lasts while the side(s) that started the cycle still snore. */
-static bool trigger_still_snoring(SnoreTrigger trig) {
-    switch (trig) {
-    case TRIG_LEFT:  return snore_left;
-    case TRIG_RIGHT: return snore_right;
-    case TRIG_BOTH:  return snore_left || snore_right;  // deflate only once both sides have stopped
-    }
-    return false;
-}
-#endif
 
 const AirStatus *AirControl_Status(uint32_t i) { // get current channel status
     return i < AIR_CHANNELS ? &channels[i].status : 0;
-}
-/* One new reading (s->status.raw_adc) for channel i.
-   Only called after startup and while the sensor is healthy. */
-static void channel_step(uint32_t i, uint32_t now) {
-    Channel *s = &channels[i];
-
-    switch (s->status.state) {
-    case AIR_INIT:
-        /* 1. Right at the start of INIT: average the first ZERO_SAMPLES raw values
-              into zero_for_init. */
-        if (!s->zero_ready) {
-            s->zero_sum += s->status.raw_adc;
-            if (++s->zero_n < ZERO_SAMPLES) break;
-
-            s->zero_for_init = (int32_t)(s->zero_sum / (int64_t)s->zero_n);
-            s->zero_ready = true;
-        }
-
-        /* 2. Stay in INIT until INIT has lasted INIT_SETTLE_MS and
-              - AIR_SNORE_TRIGGER = 1: no bladder is busy and the snore flags pick this channel
-                (re-checked on every reading until the cycle actually starts);
-              - AIR_SNORE_TRIGGER = 0: it is this channel's turn. */
-        if ((uint32_t)(now - s->since) < INIT_SETTLE_MS) break;
-#if AIR_SNORE_TRIGGER
-        uint32_t want_ch;
-        SnoreTrigger trig;
-        if (bladder_busy) break;
-        if (!snore_request(&want_ch, &trig) || want_ch != i) break; // Will only proceed if snoring is detected
-#else
-        if (i != active_ch) break;
-#endif
-
-        /* 3. Start inflating. At this moment:
-                drift  = raw - zero_for_init
-                target = zero_for_init + drift + delta (inflate_delta_kpa, in raw counts) */
-        {
-            int32_t delta_raw = kpa_to_raw(i, inflate_delta_kpa);
-            s->drift = s->status.raw_adc - s->zero_for_init;
-            s->target_raw = s->zero_for_init + s->drift + delta_raw;
-            s->start_raw = s->status.raw_adc;
-            set_inflate(i, now);
-#if AIR_SNORE_TRIGGER
-            bladder_busy = true;    // cleared when this channel enters INIT again
-            busy_ch = i;
-            busy_trigger = trig;    // fixed for this cycle: decides when HOLD ends
-#else
-            active_started = true;
-#endif
-        }
-        break;
-
-    case AIR_INFLATE: {
-        if (s->phase != PH_VALVE) break;    // pump lead / trail are timed, see AirControl_Update()
-        bool reached = s->status.raw_adc >= s->target_raw;          // target set when INFLATE started
-        bool too_high = s->status.raw_adc - s->start_raw > kpa_to_raw(i, MAX_RISE_KPA);   // safety: rise during this INFLATE
-        if (reached || too_high) {
-            s->inflate_ms = now - s->phase_since;   // how long the inflate valve was open
-            close_both(i);                          // valve closed, pump keeps running PUMP_TRAIL_MS, then HOLD
-            set_phase(i, PH_TRAIL, now);
-        }
-        break;
-    }
-    case AIR_HOLD:
-#if AIR_SNORE_TRIGGER
-        if (!trigger_still_snoring(busy_trigger)) set_deflate(i, now);  // snoring stopped: deflate for inflate_ms
-#endif                                          // timed mode: ends after HOLD_DURATION_MS, see AirControl_Update()
-        break;
-
-    case AIR_STABILIZE: // ends after stabilize_ms, see AirControl_Update() -> set_init(i, now)
-    case AIR_ABORT:     // pump lead, valve open abort_ms, pump trail, see AirControl_Update() -> set_init(i, now)
-    case AIR_DEFLATE:   // pump lead, valve open inflate_ms, pump trail, see AirControl_Update() -> set_stabilize()
-        break;
-    }
 }
 
 void AirControl_Update(void) {
@@ -570,38 +649,24 @@ void AirControl_Update(void) {
 
     if (startup_step != STARTUP_DONE) startup_update(now);
 
-    /* Time-based checks before reading any converter. */
+    /* Time-based steps before reading any converter. */
     for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
         Channel *s = &channels[i];
-        if (startup_step == STARTUP_DONE && s->status.state == AIR_INFLATE) {
+        if (startup_step == STARTUP_DONE) {
             uint32_t in_phase = now - s->phase_since;
-            if (s->phase == PH_LEAD && in_phase >= PUMP_LEAD_MS) {
-                open_inflate(i);                // pump is running: open the valve
-                set_phase(i, PH_VALVE, now);
-            } else if (s->phase == PH_VALVE && in_phase >= INFLATE_TIMEOUT_MS) {
-                s->inflate_ms = in_phase;       // how long the inflate valve was open
-                set_abort(i, now, s->inflate_ms, "ABORT_TIMEOUT");  // safety: let out what went in, then INIT
-            } else if (s->phase == PH_TRAIL && in_phase >= PUMP_TRAIL_MS) {
-                set_hold(i, now);               // pump off, valves closed
+            if (s->status.state == AIR_INFLATE) {
+                if (s->phase == PH_LEAD && in_phase >= PUMP_LEAD_MS) {
+                    open_inflate(i);                // pump is running: open the valve
+                    set_phase(i, PH_VALVE, now);
+                } else if (s->phase == PH_VALVE && in_phase >= INFLATE_TIMEOUT_MS) {
+                    start_deflate(i, now, AIR_ABORT, "ABORT_TIMEOUT");  // safety: let out all of this channel
+                } else if (s->phase == PH_TRAIL && in_phase >= PUMP_TRAIL_MS) {
+                    set_hold(i, now);               // pump off, valves closed
+                }
+            } else if (s->status.state == AIR_STABILIZE &&
+                       (uint32_t)(now - s->since) >= s->stabilize_ms) {
+                set_init(i, now);                   // settled: back to INIT (level 0)
             }
-        }
-#if !AIR_SNORE_TRIGGER
-        if (startup_step == STARTUP_DONE && s->status.state == AIR_HOLD &&
-            (uint32_t)(now - s->since) >= HOLD_DURATION_MS) {
-            set_deflate(i, now);    // timed mode: held long enough, deflate for inflate_ms
-        }
-#endif
-        if (startup_step == STARTUP_DONE && s->status.state == AIR_DEFLATE &&
-            pumped_deflate_step(i, now, deflate_limit(s->inflate_ms))) {
-            set_stabilize(i, now, STABILIZE_MS);  // deflated as long as it inflated: let the reading settle
-        }
-        if (startup_step == STARTUP_DONE && s->status.state == AIR_STABILIZE &&
-            (uint32_t)(now - s->since) >= s->stabilize_ms) {
-            set_init(i, now);   // settled: back to INIT (new baseline)
-        }
-        if (startup_step == STARTUP_DONE && s->status.state == AIR_ABORT &&
-            pumped_deflate_step(i, now, s->abort_ms)) {
-            set_init(i, now);   // aborted cycle has let its air out: back to INIT (new baseline)
         }
         if (!s->status.fault && (uint32_t)(now - s->last_read) >= SENSOR_TIMEOUT_MS) {
             s->status.fault = 1;    // no reading for too long
@@ -634,10 +699,9 @@ void AirControl_Update(void) {
 #endif
         if (s->status.fault) {  // sensor is back
             s->status.fault = 0;
-            // DEFLATE, STABILIZE and ABORT finish first (they then go on to INIT);
-            // otherwise restart this channel from INIT with a fresh baseline.
-            if (startup_step == STARTUP_DONE && s->status.state != AIR_ABORT &&
-                s->status.state != AIR_DEFLATE && s->status.state != AIR_STABILIZE) set_init(i, now);
+            // DEFLATE, ABORT and STABILIZE finish first (they then go on to INIT);
+            // a channel in INIT starts INIT again.
+            if (startup_step == STARTUP_DONE && s->status.state == AIR_INIT) set_init(i, now);
             continue;
         }
 
@@ -656,13 +720,31 @@ void AirControl_Update(void) {
 
 #if AIR_CALIBRATION_MODE
         (void)channel_step;     // controller disabled: valves never open
+        (void)head_lift_check;
 #else
+        if (i == HEAD_SENSOR_CH) head_lift_check(raw, now);    // head lifted -> deflate all
         channel_step(i, now);
 #endif
     }
 
-#if !AIR_SNORE_TRIGGER
-    turn_update();
+#if AIR_CALIBRATION_MODE
+    (void)deflate_update;       // controller disabled
+    (void)inflate_schedule;
+#else
+    if (startup_step == STARTUP_DONE) {
+        now = HAL_GetTick();
+        deflate_update(now);
+
+        if (deflate_all) {      // head-lift deflation is over once every channel is back in INIT
+            bool all_init = true;
+            for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
+                if (channels[i].status.state != AIR_INIT) all_init = false;
+            }
+            if (all_init) deflate_all = false;
+        }
+
+        inflate_schedule(now);
+    }
 #endif
 
     update_pumps();
@@ -670,7 +752,7 @@ void AirControl_Update(void) {
     /* Log all channels on one line once per second over USB CDC. */
     static uint32_t last_log = 0;
     if ((uint32_t)(HAL_GetTick() - last_log) >= 1000U) {
-        static char msg[320];
+        static char msg[400];
         unsigned used = 0;
 #if AIR_CALIBRATION_MODE
         /* CSV: CAL,t_ms,raw1,n1,raw2,n2,raw3,n3
@@ -688,16 +770,19 @@ void AirControl_Update(void) {
         }
 #else
         /* Cycle state of each channel; during the startup sequence every channel
-           shows the startup step instead (the cycle has not started yet). */
+           shows the startup step instead (the cycle has not started yet).
+           lv = level (with the locked side), in = total inflate valve time. */
         static const char *const state_names[] = {"INIT", "INFLATE", "HOLD", "DEFLATE", "ABORT", "STABILIZE"};
         static const char *const startup_names[] = {"START_INFLATE(lead)", "START_INFLATE", "START_INFLATE(trail)",
                                                     "START_WAIT",
                                                     "START_DEFLATE(lead)", "START_DEFLATE", "START_DEFLATE(trail)",
                                                     "DONE"};
-        static const char *const phase_names[] = {"", "(lead)", "", "(trail)"};
+        static const char *const phase_names[] = {"", "(lead)", "", "(trail)", "(wait)"};
+        static const char *const trig_names[] = {"(L)", "(R)", "(LR)"};
 
         for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
-            AirStatus *p = &channels[i].status;
+            const Channel *c = &channels[i];
+            const AirStatus *p = &c->status;
             int32_t milli = (int32_t)(p->pressure_kpa * 1000.0f);
             uint32_t mag = (uint32_t)(milli < 0 ? -milli : milli);
 
@@ -707,12 +792,12 @@ void AirControl_Update(void) {
             const char *valve = p->fault ? "FAULT" :
                 (in ? "INFLATE" : (ex ? "DEFLATE" : "CLOSED"));
             const char *state = (startup_step != STARTUP_DONE) ? startup_names[startup_step]
-                              : (p->state == AIR_ABORT && channels[i].abort_why) ? channels[i].abort_why
+                              : (p->state == AIR_ABORT && c->abort_why) ? c->abort_why
                               : state_names[p->state];
-            const char *phase = (startup_step != STARTUP_DONE) ? "" : phase_names[channels[i].phase];
+            const char *phase = (startup_step != STARTUP_DONE) ? "" : phase_names[c->phase];
 
             int n = snprintf(msg + used, sizeof(msg) - used,
-                "%sSensor%lu: raw=%ld %s%lu.%03lu kPa %s state=%s%s",
+                "%sSensor%lu: raw=%ld %s%lu.%03lu kPa %s state=%s%s lv=%u%s in=%lu.%lus",
                 i ? " | " : "",
                 (unsigned long)(i + 1),
                 (long)p->raw_adc,
@@ -721,20 +806,24 @@ void AirControl_Update(void) {
                 (unsigned long)(mag % 1000U),
                 valve,
                 state,
-                phase);
+                phase,
+                (unsigned)p->level,
+                p->level ? trig_names[c->trigger] : "",
+                (unsigned long)(p->inflate_total_ms / 1000U),
+                (unsigned long)((p->inflate_total_ms % 1000U) / 100U));
             if (n < 0 || (unsigned)n >= sizeof(msg) - used) return;
             used += (unsigned)n;
         }
-        if (startup_step == STARTUP_DONE) {
-#if AIR_SNORE_TRIGGER
-            static const char *const trig_names[] = {"L", "R", "LR"};
-            int n = bladder_busy
-                ? snprintf(msg + used, sizeof(msg) - used, " | busy=Sensor%lu(%s)",
-                           (unsigned long)(busy_ch + 1U), trig_names[busy_trigger])
-                : snprintf(msg + used, sizeof(msg) - used, " | busy=-");
-#else
-            int n = snprintf(msg + used, sizeof(msg) - used, " | turn=Sensor%lu", (unsigned long)(active_ch + 1U));
-#endif
+        if (deflate_all) {
+            int n = snprintf(msg + used, sizeof(msg) - used, " | DEFLATE_ALL");
+            if (n < 0 || (unsigned)n >= sizeof(msg) - used) return;
+            used += (unsigned)n;
+        }
+        {
+            /* Largest sudden drop of the head sensor since the last line (to tune HEAD_LIFT_DROP_KPA). */
+            uint32_t milli = (uint32_t)((float)head_drop_max / pins[HEAD_SENSOR_CH].scale);
+            int n = snprintf(msg + used, sizeof(msg) - used, " | headdrop=%lu.%03lukPa",
+                             (unsigned long)(milli / 1000U), (unsigned long)(milli % 1000U));
             if (n < 0 || (unsigned)n >= sizeof(msg) - used) return;
             used += (unsigned)n;
         }
@@ -754,6 +843,7 @@ void AirControl_Update(void) {
             msg[used++] = '\n';
             if (CDC_Transmit_FS((uint8_t *)msg, (uint16_t)used) != USBD_BUSY) {
                 last_log = HAL_GetTick();
+                head_drop_max = 0;
 #if AIR_CALIBRATION_MODE
                 // Start a new average only once this one was actually sent.
                 memset(cal_sum, 0, sizeof(cal_sum));
@@ -763,4 +853,3 @@ void AirControl_Update(void) {
         }
     }
 }
-
