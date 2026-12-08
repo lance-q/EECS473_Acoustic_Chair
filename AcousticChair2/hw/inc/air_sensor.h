@@ -24,7 +24,7 @@
 
 // Safety limits are relative (raw rise above a reference), so a sensor that drifts upward does not trigger them.
 #define MAX_RISE_KPA 0.2f               // INFLATE stops (-> HOLD) once raw is this far above the raw at the start of INFLATE.
-#define INFLATE_TIMEOUT_MS 20000U       // Safety: INFLATE never lasts longer than this (-> ABORT -> INIT).
+#define INFLATE_TIMEOUT_MS 20000U       // Safety: the inflate valve is never open longer than this (-> ABORT -> INIT).
 
 #define STABILIZE_MS 5000U              // STABILIZE: valves closed this long after DEFLATE, before INIT.
 #define INIT_SETTLE_MS 5000U            // INIT: how long INIT lasts (from entering it) before INFLATE may start.
@@ -38,6 +38,19 @@
 
 #define SENSOR_TIMEOUT_MS 1000U         // No reading from a sensor for this long -> fault (-> ABORT -> INIT).
 
+// Pumps: active-high MOSFET outputs, configured by AirSensor_Init().
+// Every inflation / deflation (INFLATE, DEFLATE, ABORT and the startup sequence) runs as:
+//   pump on, valves closed (PUMP_LEAD_MS) -> valve open -> valve closed, pump still on (PUMP_TRAIL_MS)
+//   -> pump off -> next state.
+// The inflate pump serves INFLATE and the startup inflation; the deflate pump serves DEFLATE, ABORT
+// and the startup deflation.
+#define INFLATE_PUMP_GPIO_Port GPIOB    // PUMP1, J9, PB6
+#define INFLATE_PUMP_Pin GPIO_PIN_6
+#define DEFLATE_PUMP_GPIO_Port GPIOA    // PUMP2, J17, PA15
+#define DEFLATE_PUMP_Pin GPIO_PIN_15
+#define PUMP_LEAD_MS 2000U              // pump runs this long before the valve opens
+#define PUMP_TRAIL_MS 2000U             // pump keeps running this long after the valve closes
+
 #define HX710_ATM_RAW_1 -2731485L        // Set each offset using its own sensor at atmospheric pressure.
 #define HX710_ATM_RAW_2 -1222261L
 #define HX710_ATM_RAW_3 -735759L
@@ -49,9 +62,9 @@
 // Startup sequence, run once by AirControl_Init()/AirControl_Update() before the cycle starts.
 // 1 = run it; 0 = skip it: every channel starts straight in INIT (valves closed), channel 1's turn first.
 #define AIR_STARTUP_ENABLE 1
-#define INITIAL_VALVE_INFLATE_DURATION 15000U    // 1. all inflate valves open this long
-#define INITIAL_USER_WAIT_DURATION 5000U       // 2. all valves closed while the user lies down
-#define INITIAL_VALVE_DEFLATE_DURATION  2000U    // 3. all deflate valves open this long
+#define INITIAL_VALVE_INFLATE_DURATION 15000U    // 1. all inflate valves open this long (inflate pump lead / trail around it)
+#define INITIAL_USER_WAIT_DURATION 5000U       // 2. all valves closed, pumps off, while the user lies down
+#define INITIAL_VALVE_DEFLATE_DURATION  2000U    // 3. all deflate valves open this long (deflate pump lead / trail around it)
 #define INITIAL_STABILIZE_DURATION 2000U        // 4. all channels in STABILIZE (valves closed) this long, then INIT
 #define INITIAL_MAX_RISE_KPA 1.4f               // a channel stops its startup inflation early once raw is
                                                 // this far above its first reading of the startup
@@ -68,10 +81,10 @@
 // (a sensor fault during DEFLATE or STABILIZE is ignored: both are timed and finish as usual)
 typedef enum {
     AIR_INIT,       // valves closed
-    AIR_INFLATE,    // inflate valve open
-    AIR_HOLD,       // valves closed
-    AIR_DEFLATE,    // deflate valve open for inflate_ms
-    AIR_ABORT,      // cycle aborted (INFLATE timeout or sensor fault): deflate valve open
+    AIR_INFLATE,    // inflate pump lead, inflate valve open until target, inflate pump trail
+    AIR_HOLD,       // valves closed, pumps off
+    AIR_DEFLATE,    // deflate pump lead, deflate valve open for inflate_ms, deflate pump trail
+    AIR_ABORT,      // cycle aborted (INFLATE timeout or sensor fault): like DEFLATE, the valve open
                     // long enough to let out what this cycle put in, then INIT
     AIR_STABILIZE   // after DEFLATE: valves closed for STABILIZE_MS so the reading settles, then INIT
 } AirState;
