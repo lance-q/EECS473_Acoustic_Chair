@@ -22,7 +22,8 @@ class ClosedLoopPanel(QWidget):
         layout = QVBoxLayout(self)
         description = QLabel(
             "Follow your breathing, then gently slow the upwards/downwards sweep. "
-            "Learning: 30 seconds of clean data (longer if needed). "
+            "Learning: a 30-second observation window; brief interruptions are tolerated. "
+            "If phase/rate checks are not ready by 60 seconds, learning stops with an explanation. "
             "After at least 5 minutes of guidance, a target within ±1 breath/min for 3 minutes "
             "with consistent breaths triggers a 60-second fade. The session limit also stops playback. "
             "This mode does not classify sleep stages. Breathe comfortably; do not force deeper breaths.")
@@ -71,6 +72,7 @@ class ClosedLoopPanel(QWidget):
         self.status.setWordWrap(True)
         self.metrics = QLabel("Measured: —   Guide: —   Intensity: —")
         self.quality = QLabel("Signal: waiting for fresh rate and phase estimates")
+        self.quality.setWordWrap(True)
         layout.addWidget(self.status)
         layout.addWidget(self.metrics)
         layout.addWidget(self.quality)
@@ -157,7 +159,8 @@ class ClosedLoopPanel(QWidget):
             elapsed = max(0, time.monotonic() - c.started) if c.active else 0
             text = f"{c.stage}"
             if c.stage == "Learning":
-                text += f" · {elapsed:.0f} s elapsed · need 30 s of clean data and at least two full cycles"
+                text += (f" · {elapsed:.0f} s elapsed · {c.settings.learning_seconds:.0f} s observation window"
+                         f" · {c.learning_limit:.0f} s limit · outputs OFF")
             if c.sensor is not None:
                 text += f" · using FSR{c.sensor + 1}"
             if c.reason:
@@ -166,8 +169,13 @@ class ClosedLoopPanel(QWidget):
         measured = f"{c.measured_bpm:.1f}" if c.measured_bpm is not None else "—"
         guide = f"{c.guide_bpm:.1f}" if c.guide_bpm is not None else "—"
         self.metrics.setText(f"Measured: {measured} /min   Guide: {guide} /min   Intensity: {c.intensity:.0f}%")
-        self.quality.setText("Signal: tracking fresh rate and phase" if c.active and c.device_started
-                             else "Signal: waiting for fresh rate and phase estimates")
+        if c.active and c.device_started:
+            self.quality.setText(c.tracking_status if c.phase_lost_at is not None else
+                                 "Signal: tracking fresh rate and phase. " + c.tracking_status)
+        elif c.device_started:
+            self.quality.setText(c.stage)
+        else:
+            self.quality.setText(c.learning_status)
 
     def shutdown(self):
         self.timer.stop()
