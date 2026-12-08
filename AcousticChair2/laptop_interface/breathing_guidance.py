@@ -1,7 +1,8 @@
 """Causal breathing phase and adaptive guidance; no Qt or serial ownership.
 
 The existing confirmed peaks/FFT remain unchanged. This tracker uses lightly
-filtered raw samples for prompt phase cues, never the display's held rate.
+filtered raw samples for prompt phase cues. Unreliable or held measurements
+pause adaptation while playback continues at the last confirmed settings.
 All timing constants below are experimental controller settings, not sleep
 classification thresholds. A relaxation target does not establish sleep onset.
 """
@@ -178,8 +179,9 @@ class GuidanceController:
 
     feed() consumes the existing twelve-field FSR rows. tick() returns command
     strings for the existing worker; acknowledge() handles firmware replies.
-    Phase can fail over to an aligned sensor or reacquire briefly at zero
-    intensity. Missing data, expired acknowledgements, or failed recovery stop.
+    Phase can fail over to an aligned sensor. Lost phase, invalid samples, and
+    held rates keep the last confirmed rhythm playing until live tracking returns.
+    Manual stops, session completion, and communication failures still stop.
     """
 
     def __init__(self):
@@ -193,7 +195,7 @@ class GuidanceController:
         self.learning_status = "Waiting for breathing samples"
         self.aligned_sensors = set()
         self.phase_lost_at = None
-        self.resume_at = None
+        self.rate_is_held = False
         self.tracking_status = ""
         self.last_inhale_percent = 45
 
@@ -227,19 +229,21 @@ class GuidanceController:
         return ["STOP_ALL"]
 
     def update_rate(self, bpm, now, held=False):
-        """Accept the existing FFT estimator's fresh rate, never a held display value."""
+        """Adapt only to fresh FFT estimates; held/missing values preserve playback."""
         if not self.active:
             return
         valid = bpm is not None and math.isfinite(bpm) and 5 <= bpm <= 40 and not held
         self.reference_bpm = float(bpm) if valid else None
         self.reference_at = now if valid else None
+        self.rate_is_held = not valid
         self.reference_problem = ("No live FFT breathing rate" if bpm is None else
                                   "FFT rate is held; waiting for a live estimate" if held else
                                   "Invalid FFT rate" if not math.isfinite(bpm) else
                                   f"FFT rate {bpm:.1f}/min is outside the supported 5–40/min range" if not valid else
                                   "Waiting for a fresh FFT rate")
-        for tracker in self.trackers:
-            tracker.set_expected_period(60 / bpm if valid else None)
+        if valid:
+            for tracker in self.trackers:
+                tracker.set_expected_period(60 / bpm)
         if self.sensor is None:
             self.measured_bpm = self.reference_bpm
 
@@ -253,10 +257,15 @@ class GuidanceController:
         if self._device_stamp is None:
             self._device_stamp, self._host_stamp = stamp, now
         delta = ((stamp - self._device_stamp + 2**31) % 2**32 - 2**31) / 1000.0
-        # A reboot/clock discontinuity invalidates this session, rather than
-        # counting a discontinuity as breathing or automatically restarting it.
+        # Reject discontinuous sample timing without turning it into a breath
+        # or stopping an established guide. Firmware/transport errors are handled
+        # independently by replies and the communication watchdog.
         if delta < -.1 or abs(delta - (now - self._host_stamp)) > 2:
-            self.reason = "Device clock changed or sensor data delayed; restart guidance."
+            for tracker in self.trackers:
+                tracker.clear("sensor clock discontinuity; reacquiring phase")
+            self.received = [None, None]
+            self.learning_rows = [deque(), deque()]
+            self._device_stamp, self._host_stamp = stamp, now
             return
         self._sample_clock += delta
         self._device_stamp, self._host_stamp = stamp, now
@@ -361,28 +370,30 @@ class GuidanceController:
             else:
                 self.aligned_sensors.discard(index)
 
-    def _reacquire_phase(self, now, problem):
-        """Fade quiet over one second, then allow at most two breaths to recover.
+    def _hold_rhythm(self, now, problem):
+        """Continue the last confirmed rhythm/intensity while tracking is uncertain.
 
-        Only entered with fresh FFT, live ADC/presence and a usable signal span.
-        No phase corrections, slowing, intensity progress or completion credit
-        are produced while phase is unconfirmed. The firmware lease stays active
-        so recovering phase can resume without a DAC restart or DC-bias jump.
+        There is no quality-recovery timeout and no quality-triggered mute.
+        Phase correction, slowing, intensity adaptation and completion credit
+        pause. The independent session deadline/final fade and transport
+        watchdog still apply, and guide updates continue renewing the MCU lease.
         """
         if self.phase_lost_at is None:
             self.phase_lost_at = now
-            self.recovery_intensity = self.intensity
-            self.recovery_limit = min(20.0, max(6.0, 120 / self.reference_bpm))
+            self.held_intensity = self.intensity
             self.recovery_cycle_after = self._sample_clock
-            self.resume_at = None
-        elapsed = now - self.phase_lost_at
         self.stable_since = None
-        self.stage = "Reacquiring phase"
-        self.tracking_status = (f"FSR{self.sensor + 1}: {problem}. Fading quiet; "
-                                f"{max(0, self.recovery_limit - elapsed):.0f} s left to recover.")
-        self.intensity = self.recovery_intensity * max(0, 1 - elapsed)
-        if elapsed >= self.recovery_limit:
-            return self.stop("Guidance stopped: phase did not recover: " + problem + "; restart guidance")
+        self.stage = "Holding learned rhythm"
+        self.tracking_status = (f"{problem}. Continuing the last confirmed rhythm and intensity; "
+                                "adaptation and the stable-target timer are paused.")
+        self.intensity = self.held_intensity
+        if now - self.started >= self.settings.session_minutes * 60 - 60:
+            self._fade(now, "Session time limit")
+        if self.fade_started is not None:
+            self.stage = "Fading"
+            self.intensity = self.fade_intensity * max(0, 1 - (now - self.fade_started) / 60)
+            if now - self.fade_started >= 60:
+                return self.stop("Complete · " + self.reason)
         if not self.confirmed or now - self.last_sent < .25:
             return []
         self.last_sent = now
@@ -413,8 +424,6 @@ class GuidanceController:
             return []
         dt = max(0, min(now - self.last_tick, .5))
         self.last_tick = now
-        if self.reason and self.fade_started is None:
-            return self.stop(self.reason)
         limit = self.settings.session_minutes * 60
         if now - self.started >= limit:
             return self.stop("Complete · session time limit")
@@ -445,10 +454,11 @@ class GuidanceController:
         else:
             tracker = self.trackers[self.sensor]
         if not fresh_rate:
-            self.stable_since = None
+            self.rate_is_held = True
             problem = (f"FFT updates stalled for {now - self.reference_at:.1f} s"
                        if self.reference_at is not None else self.reference_problem)
-            return self.stop("Guidance stopped: " + problem + "; restart guidance")
+            return self._hold_rhythm(now, problem)
+        self.rate_is_held = False
         self.measured_bpm = self.reference_bpm
         if not self._phase_ready(self.sensor, now):
             self.stable_since = None
@@ -460,22 +470,15 @@ class GuidanceController:
                 tracker = self.trackers[backup]
             else:
                 problem = self._tracking_problem(self.sensor, now)
-                live_waveform = (self.received[self.sensor] is not None
-                                 and now - self.received[self.sensor] < .75
-                                 and tracker.last_sample is not None and tracker.span >= 5)
-                if live_waveform and self.device_started and self.fade_started is None:
-                    return self._reacquire_phase(now, problem)
-                return self.stop(f"Guidance stopped: FSR{self.sensor + 1}: " + problem + "; restart guidance")
+                return self._hold_rhythm(now, f"FSR{self.sensor + 1}: {problem}")
         if self.phase_lost_at is not None:
             latest = tracker.cycles[-1]
             if (latest[0] < self.recovery_cycle_after or
                     abs(60 / latest[1] - self.reference_bpm) > max(1.5, self.reference_bpm * .2) + 1e-6):
-                return self._reacquire_phase(now, "waiting for a new completed cycle matching the live FFT rate")
+                return self._hold_rhythm(now, "Waiting for a new completed cycle matching the live FFT rate")
             self.active_started += now - self.phase_lost_at
-            self.resume_at = now
-            self.resume_intensity = self.recovery_intensity
             self.phase_lost_at = None
-            self.tracking_status = "Phase recovered; resuming intensity smoothly."
+            self.tracking_status = "Live rate and phase recovered; adaptation resumed."
         self._remember_backups(now)
         elapsed = now - self.active_started
         inhale = tracker.inhale if elapsed < 30 else .45 + (tracker.inhale - .45) * max(0, 1 - (elapsed - 30) / 120)
@@ -509,10 +512,6 @@ class GuidanceController:
         desired_intensity = self.settings.amplitude_percent * (1 - .5 * progress)
         self.intensity = max(desired_intensity, self.intensity - self.settings.amplitude_percent / 120 * dt) \
             if desired_intensity < self.intensity else self.intensity
-        if self.resume_at is not None:
-            self.intensity = min(desired_intensity, self.resume_intensity * min(1, now - self.resume_at))
-            if now - self.resume_at >= 1:
-                self.resume_at = None
         recent = [c[1] for c in tracker.cycles if c[0] >= tracker_now - 60]
         steady = (len(recent) >= 5 and pstdev(recent) / median(recent) <= .15
                   and abs(self.measured_bpm - self.goal) <= 1
@@ -526,7 +525,8 @@ class GuidanceController:
             self.intensity = self.fade_intensity * max(0, 1 - (now - self.fade_started) / 60)
             if now - self.fade_started >= 60:
                 return self.stop("Complete · " + self.reason)
-        # Never use the FFT estimate's held value to renew playback or finish a session.
+        # Fresh measurements can adapt playback; held values cannot earn target
+        # completion credit. The holding path renews playback without adaptation.
         period_ms = min(12000, max(1500, round(60000 / self.guide_bpm)))
         self.last_inhale_percent = round(inhale * 100)
         phase = min(999, round(observed * 1000))

@@ -26,6 +26,8 @@ class ClosedLoopPanel(QWidget):
             "If phase/rate checks are not ready by 60 seconds, learning stops with an explanation. "
             "After at least 5 minutes of guidance, a target within ±1 breath/min for 3 minutes "
             "with consistent breaths triggers a 60-second fade. The session limit also stops playback. "
+            "During movement, poor data or held rate estimates, the last learned rhythm continues "
+            "and automatic adaptation pauses. "
             "This mode does not classify sleep stages. Breathe comfortably; do not force deeper breaths.")
         description.setWordWrap(True)
         layout.addWidget(description)
@@ -167,6 +169,8 @@ class ClosedLoopPanel(QWidget):
                 text += f" · {c.reason}"
             self.status.setText(text)
         measured = f"{c.measured_bpm:.1f}" if c.measured_bpm is not None else "—"
+        if c.rate_is_held and c.measured_bpm is not None:
+            measured += " (last confirmed)"
         guide = f"{c.guide_bpm:.1f}" if c.guide_bpm is not None else "—"
         self.metrics.setText(f"Measured: {measured} /min   Guide: {guide} /min   Intensity: {c.intensity:.0f}%")
         if c.active and c.device_started:
