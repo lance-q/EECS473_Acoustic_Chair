@@ -29,8 +29,8 @@
    inflate last goes first. A channel at AIR_MAX_LEVEL, or no longer snoring, stays in HOLD.
    ----------------------------------------------------------------------------------- */
 #define AIR_MAX_LEVEL 3U                // highest level of a channel
-#define INFLATE_STEP_KPA 0.15f           // pressure added per level (run time: AirControl_SetInflateStep())
-#define STEP_MAX_RISE_KPA 0.5f         // safety: one INFLATE stops once raw is this far above its start
+#define INFLATE_STEP_KPA 0.2f           // pressure added per level (run time: AirControl_SetInflateStep())
+#define STEP_MAX_RISE_KPA 0.6f         // safety: one INFLATE stops once raw is this far above its start
 #define TOTAL_MAX_RISE_KPA 2.0f         // safety: no target above the reading at the start of level 1 + this
 #define HOLD_STEP_MS 10000U             // a channel stays in HOLD at least this long before its next level
 #define INFLATE_TIMEOUT_MS 20000U       // safety: one INFLATE never pumps longer than this (-> ABORT)
