@@ -112,3 +112,5 @@ void AirValve_CloseBoth(uint32_t ch);      // both valves of the channel closed
 // Pumps: MOSFET outputs, active high 
 void AirPump_SetInflate(bool on);
 void AirPump_SetDeflate(bool on);
+
+#endif
