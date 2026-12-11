@@ -10,6 +10,29 @@
 extern "C" {
 #endif
 
+/* ==================================================================================
+   Transducer array: sine drive for the vibration transducers through MCP4728 DACs
+   ----------------------------------------------------------------------------------
+   Hardware path:
+     TIM6 update interrupt at TRANSDUCER_SAMPLE_RATE_HZ (4 kHz with one DAC chip;
+       1 MHz timer tick, period TRANSDUCER_SAMPLE_PERIOD_TICKS)
+     -> TransducerArray_TimerCallback(): one 12-bit sample per channel
+     -> MCP4728 fast write over I2C1 DMA (PA9 = SCL, PA10 = SDA), one chip after another
+     -> LDAC (PA6) pulse after the last chip: all outputs change together
+     -> DAC outputs drive the transducer amplifiers.
+   Channel n = DAC chip n/4 (I2C address 0x60 + n/4), output n%4 (A, B, C, D).
+   DAC code of a sample: (2048 + amplitude * sin(phase)), clamped to 0..4095, times the
+   soft-start / soft-stop gain, so the 2048 DC bias fades in and out with the sine.
+   Unused outputs, and all outputs after the last playback, are written as 0.
+   TIM6 runs only while something plays and stops after the final zero frame.
+
+   Wiring (main.c):
+     TransducerArray_Init(&hi2c1, &htim6, LDAC_GPIO_Port, LDAC_Pin);  // after MX_*_Init()
+     HAL_TIM_PeriodElapsedCallback() -> TransducerArray_TimerCallback(htim);
+     HAL_I2C_MasterTxCpltCallback()  -> TransducerArray_I2CTxCompleteCallback(hi2c);
+     HAL_I2C_ErrorCallback()         -> TransducerArray_I2CErrorCallback(hi2c);
+   ================================================================================== */
+
 #define TRANSDUCER_MAX_AMPLITUDE_CODE   2047U
 #define TRANSDUCER_DEFAULT_AMPLITUDE    500U
 #define TRANSDUCER_DURATION_CONTINUOUS     0U
@@ -170,6 +193,19 @@ void Guide_Poll(void);
 /** @brief Return true only while guidance owns the array and its lease is valid. */
 bool Guide_IsActive(void);
 
+/* ------------------------------- hardware interface -------------------------------
+   The three callbacks below connect the array to TIM6 and I2C1 and must be called from
+   the HAL callbacks (see "Wiring" above); they ignore other timers and buses.
+   TimerCallback:  if the previous DAC frame is still being sent, count an underrun and
+                   skip this sample; otherwise advance every channel's phase, amplitude
+                   ramp and soft-start/stop envelope, compute its DAC code and start the
+                   DMA write to the first chip.
+   I2CTxComplete:  send the frame to the next chip, or pulse LDAC after the last chip;
+                   stop TIM6 once the final zero frame has been sent.
+   I2CError:       release every chip's driver state (the outputs keep their last
+                   codes); the next timer tick sends a new frame.
+   ---------------------------------------------------------------------------------- */
+
 /* Generate and send the next sample frame from the sample-timer ISR. */
 void TransducerArray_TimerCallback(TIM_HandleTypeDef *htim);
 
@@ -178,6 +214,12 @@ void TransducerArray_I2CTxCompleteCallback(I2C_HandleTypeDef *hi2c);
 
 /* Recover the DAC driver state after an I2C transfer error. */
 void TransducerArray_I2CErrorCallback(I2C_HandleTypeDef *hi2c);
+
+/* Start the TIM6 sample interrupt (HAL_TIM_Base_Start_IT) unless it is already running.
+ * The Play / Guide / respiration functions call it themselves and the timer stops on its
+ * own after the last zero frame, so call it directly only for tests.
+ * Returns HAL_OK, HAL_ERROR before TransducerArray_Init(), or the HAL timer status. */
+HAL_StatusTypeDef TransducerArray_StartTimer(void);
 
 #ifdef __cplusplus
 }

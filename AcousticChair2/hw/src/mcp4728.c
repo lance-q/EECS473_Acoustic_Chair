@@ -2,7 +2,7 @@
 
 #define MCP4728_I2C_TIMEOUT_MS 10U
 
-static void MCP4728_PulseLdac(const MCP4728_HandleTypeDef *dac)
+void MCP4728_PulseLdac(const MCP4728_HandleTypeDef *dac)
 {
   HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(dac->ldac_port, dac->ldac_pin, GPIO_PIN_SET);

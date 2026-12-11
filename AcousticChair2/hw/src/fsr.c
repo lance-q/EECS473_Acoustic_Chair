@@ -83,30 +83,39 @@ static float Filter(FSR_State *fsr, float input)
     }
     return input;
 }
-static void CaptureChannel(unsigned channel, FSR_Sample *sample)
+HAL_StatusTypeDef FSR_ReadRaw(unsigned channel, uint16_t *raw)
 {
-    FSR_State *fsr = &sensors[channel];
-    ADC_ChannelConfTypeDef config={0};
+    if(!adc || !raw || channel>=FSR_CHANNELS) return HAL_ERROR;
 
-    config.Channel=channel==0 ? ADC_CHANNEL_12 : ADC_CHANNEL_16; // PA7 (FSR_L) & PB1 (FSR_R, rework wire from PA8)
+    ADC_ChannelConfTypeDef config={0};
+    config.Channel=channel==0 ? FSR_L_ADC_CHANNEL : FSR_R_ADC_CHANNEL;
     config.Rank=ADC_REGULAR_RANK_1;
     config.SamplingTime=ADC_SAMPLETIME_247CYCLES_5;
     config.SingleDiff=ADC_SINGLE_ENDED;
     config.OffsetNumber=ADC_OFFSET_NONE;
     config.Offset=0;
-    HAL_StatusTypeDef configured=adc ? HAL_ADC_ConfigChannel(adc,&config) : HAL_ERROR;
+    if(HAL_ADC_ConfigChannel(adc,&config)!=HAL_OK) return HAL_ERROR;
+
+    // One software start: with oversampling the ADC returns the average of the burst.
+    if(HAL_ADC_Start(adc)!=HAL_OK) return HAL_ERROR;
+    HAL_StatusTypeDef status=HAL_ADC_PollForConversion(adc,10);
+    if(status==HAL_OK) *raw=(uint16_t)HAL_ADC_GetValue(adc);
+    if(HAL_ADC_Stop(adc)!=HAL_OK) status=HAL_ERROR;
+    return status;
+}
+
+static void CaptureChannel(unsigned channel, FSR_Sample *sample)
+{
+    FSR_State *fsr = &sensors[channel];
 
     // Some flags for indicating capturing results.
     uint32_t stamp=HAL_GetTick(), raw=0, peak_stamp=0;
     float filtered=0, guarded=0, peak_value=0;
     unsigned ok=0, movement=0, peak=0;
     // Get raw values
-    if(configured==HAL_OK && HAL_ADC_Start(adc)==HAL_OK) {
-        if(HAL_ADC_PollForConversion(adc,10)==HAL_OK) {
-            raw=HAL_ADC_GetValue(adc);ok=1;
-        }
-        if(HAL_ADC_Stop(adc)!=HAL_OK)ok=0;
-    }
+    uint16_t value=0;
+    ok=FSR_ReadRaw(channel,&value)==HAL_OK;
+    raw=value;
 
     if(!ok){
         // Not okay, reset the fsr

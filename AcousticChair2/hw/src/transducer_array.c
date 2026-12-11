@@ -226,8 +226,9 @@ static bool TransducerArray_AnyChannelActive(void)
 }
 
 /* Start periodic sample interrupts unless the timer is already running. */
-static HAL_StatusTypeDef TransducerArray_StartTimer(void)
+HAL_StatusTypeDef TransducerArray_StartTimer(void)
 {
+  if (waveform_timer == NULL) return HAL_ERROR;     /* before TransducerArray_Init() */
   if (waveform_timer->State == HAL_TIM_STATE_BUSY) return HAL_OK;
 
 
