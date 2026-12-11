@@ -4,95 +4,67 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#define AIR_CHANNELS 3U
-
-// 1 = calibration: the controller never runs, so every valve stays closed, and the log
-//     prints the averaged raw ADC value of each channel once per second (CSV lines
-//     starting with "CAL", see AirControl_Update). kPa and the 710 scale are not used.
-// 0 = normal pressure control.
+// 1 = the mode for calibration, which only prints out the averaged raw ADC values of each channel
+// 0 = normal
 #define AIR_CALIBRATION_MODE 0
 
-/* ------------------------------- snore-driven levels -------------------------------
-   Snore flags come from AirControl_SetSnoreSide() (left / right, already confirmed and held).
-   Channel map: left only -> channel 0, right only -> channel 2, both sides -> channel 0
-   (channel 1 is never used after the startup sequence).
+#define AIR_CHANNELS 3U
+// Set each offset using its own sensor at atmospheric pressure.
+#define HX710_ATM_RAW_1 -2731485L       
+#define HX710_ATM_RAW_2 -1222261L
+#define HX710_ATM_RAW_3 -735759L
 
-   Level 1:  a channel in INIT for INIT_SETTLE_MS whose side snores -> INFLATE, level = 1.
-             The side(s) that started it (L / R / LR) are locked for this channel.
-   Level +1: after HOLD_STEP_MS in HOLD, whenever the locked side(s) snore and the level is
-             below AIR_MAX_LEVEL -> INFLATE again from the current reading, level + 1.
-             (L: left snores, R: right snores, LR: either side snores.)
-   Every INFLATE: target = current raw + INFLATE_STEP_KPA, but never above
-             the reading at the start of level 1 + TOTAL_MAX_RISE_KPA (at that cap no more
-             levels are added).
-   Only one channel inflates at a time; if two channels wait, the one that did not
-   inflate last goes first. A channel at AIR_MAX_LEVEL, or no longer snoring, stays in HOLD.
-   ----------------------------------------------------------------------------------- */
-#define AIR_MAX_LEVEL 3U                // highest level of a channel
-#define INFLATE_STEP_KPA 0.25f           // pressure added per level (run time: AirControl_SetInflateStep())
-#define STEP_MAX_RISE_KPA 0.65f         // safety: one INFLATE stops once raw is this far above its start
-#define TOTAL_MAX_RISE_KPA 2.0f         // safety: no target above the reading at the start of level 1 + this
-#define HOLD_STEP_MS 10000U             // a channel stays in HOLD at least this long before its next level
-#define INFLATE_TIMEOUT_MS 20000U       // safety: one INFLATE never pumps longer than this (-> ABORT)
-
-/* ----------------------------------- deflation -----------------------------------
-   Head lifted: the head sensor (channel HEAD_SENSOR_CH, never inflated after the startup)
-   reads HEAD_LIFT_DROP_KPA below its highest reading of the last HEAD_LIFT_WINDOW_MS
-   -> deflate ALL inflated channels. A channel inflating at that moment closes its valve
-   right away. (A rising reading, e.g. lying down, never triggers it.)
-   The channels deflate one after another, highest level first (same level: lower number
-   first), each for the total time its inflate pump ran (capped at DEFLATE_MAX_MS).
-   Each channel on its own: deflate valve open (VALVE_LEAD_MS) -> deflate pump on for its
-   time -> pump off, valve still open (VALVE_TRAIL_MS) -> valve closed -> STABILIZE -> INIT,
-   level 0; then the next channel. No channel inflates until every channel is back in INIT.
-   ABORT (INFLATE timeout or sensor fault in INFLATE / HOLD) deflates that one channel the
-   same way (its whole total time), then STABILIZE -> INIT, level 0.
-   ----------------------------------------------------------------------------------- */
-#define HEAD_SENSOR_CH 1U               // channel whose sensor detects the head lift (log: Sensor2)
-#define HEAD_LIFT_DROP_KPA 0.7f         // sudden drop that means "head lifted" (to be measured; see headdrop= in the log)
-#define HEAD_LIFT_WINDOW_MS 2000U       // the drop is measured against the highest reading of this long
-#define DEFLATE_MAX_MS 120000U           // upper limit of one channel's deflate valve time
-
-#define STABILIZE_MS 5000U              // STABILIZE: valves closed this long after a deflation, before INIT.
-#define INIT_SETTLE_MS 5000U            // INIT: how long INIT lasts (from entering it) before INFLATE may start.
-
-#define SENSOR_TIMEOUT_MS 1000U         // No reading from a sensor for this long -> fault.
-
-// Pumps: active-high MOSFET outputs, configured by AirSensor_Init().
-// Every inflation / deflation in the cycle (INFLATE, DEFLATE, ABORT) runs as:
-//   valve open, pump off (VALVE_LEAD_MS) -> pump on -> pump off, valve still open
-//   (VALVE_TRAIL_MS) -> valve closed -> next state.
-// The startup sequence starts the pump first instead (STARTUP_PUMP_LEAD_MS, valves closed), so
-// the pump's start-up current does not add to three valves already held open:
-//   pump on, valves closed (STARTUP_PUMP_LEAD_MS) -> all valves open -> pump off, valves still
-//   open (VALVE_TRAIL_MS) -> valves closed.
-// The inflate pump serves INFLATE and the startup inflation; the deflate pump serves DEFLATE,
-// ABORT and the startup deflation.
+// Conversion coefficients for each channel
+#define HX710_COUNTS_PER_PA_1 710.0f
+#define HX710_COUNTS_PER_PA_2 710.0f
+#define HX710_COUNTS_PER_PA_3 710.0f
+// Inflate and deflate pump GPIO Control ports
 #define INFLATE_PUMP_GPIO_Port GPIOB    // PUMP1, J9, PB6
 #define INFLATE_PUMP_Pin GPIO_PIN_6
 #define DEFLATE_PUMP_GPIO_Port GPIOA    // PUMP2, J17, PA15
 #define DEFLATE_PUMP_Pin GPIO_PIN_15
-#define VALVE_LEAD_MS 1000U             // valve open this long before the pump starts
-#define VALVE_TRAIL_MS 1000U            // valve stays open this long after the pump stopped
-#define STARTUP_PUMP_LEAD_MS 1000U      // startup only: pump runs this long before the valves open
 
-#define HX710_ATM_RAW_1 -2731485L        // Set each offset using its own sensor at atmospheric pressure.
-#define HX710_ATM_RAW_2 -1222261L
-#define HX710_ATM_RAW_3 -735759L
 
-#define HX710_COUNTS_PER_PA_1 710.0f
-#define HX710_COUNTS_PER_PA_2 710.0f
-#define HX710_COUNTS_PER_PA_3 710.0f
 
-// Startup sequence, run once by AirControl_Init()/AirControl_Update() before the cycle starts.
-// 1 = run it; 0 = skip it: every channel starts straight in INIT (valves closed).
+// Startup sequence, run once
+// Inflate -> Wait -> Deflate -> Init(Normal)
+// Open valve: pump first, then valve
+// Close valve: valve first, then pump.
 #define AIR_STARTUP_ENABLE 1
-#define INITIAL_VALVE_INFLATE_DURATION 15000U    // 1. all inflate valves open, inflate pump on, this long (pump lead before, valve trail after)
-#define INITIAL_USER_WAIT_DURATION 5000U       // 2. all valves closed, pumps off, while the user lies down
-#define INITIAL_VALVE_DEFLATE_DURATION  1000U    // 3. all deflate valves open, deflate pump on, this long (pump lead before, valve trail after)
-#define INITIAL_STABILIZE_DURATION 2000U        // 4. all channels in STABILIZE (valves closed) this long, then INIT
-#define INITIAL_MAX_RISE_KPA 1.4f               // a channel stops its startup inflation early once raw is
-                                                // this far above its first reading of the startup
+#define INITIAL_VALVE_INFLATE_DURATION 15000U    
+#define INITIAL_USER_WAIT_DURATION 5000U       
+#define INITIAL_VALVE_DEFLATE_DURATION  1000U   
+#define INITIAL_STABILIZE_DURATION 2000U        
+#define INITIAL_MAX_RISE_KPA 1.4f               // a channel stops its startup inflation early once raw is this far above its first reading of the startup
+
+
+
+// For normal states, valves always open before the pump starts, and always close after the pump starts. 
+#define VALVE_LEAD_MS 1000U             
+#define VALVE_TRAIL_MS 1000U            
+#define STARTUP_PUMP_LEAD_MS 1000U      // For startup, we changed the order.
+
+
+
+// We have multiple levels and will increase a level if snoring is detected on the same side. 
+#define AIR_MAX_LEVEL 3U                // highest level of a channel
+// Inflation
+#define INFLATE_STEP_KPA 0.25f           // pressure added per level
+#define STEP_MAX_RISE_KPA 0.65f         // safety: one INFLATE stops once raw is this far above its start
+#define TOTAL_MAX_RISE_KPA 2.0f         // safety: no target above the reading at the start of level 1 + this
+#define INFLATE_TIMEOUT_MS 20000U       // safety: one INFLATE never pumps longer than this (-> ABORT)
+//Hold 
+#define HOLD_STEP_MS 10000U             // a channel stays in HOLD at least this long before its next level
+// Deflation
+#define HEAD_SENSOR_CH 1U               // which channel we use to detect lifting head for deflation. 
+#define HEAD_LIFT_DROP_KPA 0.7f         // the sudden drop of pressure to indicate a lift of head.
+#define HEAD_LIFT_WINDOW_MS 2000U       // lift head duration
+#define DEFLATE_MAX_MS 120000U           // upper limit of one channel's deflate valve time
+// Stabilize
+#define STABILIZE_MS 5000U              // STABILIZE: valves closed this long after a deflation, before INIT.
+#define INIT_SETTLE_MS 5000U            // INIT: how long INIT lasts (from entering it) before INFLATE may start.
+// Abort
+#define SENSOR_TIMEOUT_MS 1000U         // No reading from a sensor for this long -> fault.
 
 // Per-channel cycle after the startup sequence:
 //   INIT -> INFLATE -> HOLD -> (INFLATE -> HOLD) x up to AIR_MAX_LEVEL
@@ -100,10 +72,10 @@
 //   INFLATE timeout, or sensor fault in INFLATE / HOLD: -> ABORT -> STABILIZE -> INIT
 //   (a sensor fault in INIT restarts INIT; during DEFLATE / ABORT / STABILIZE it is ignored)
 typedef enum {
-    AIR_INIT,       // valves closed, level 0
-    AIR_INFLATE,    // valve lead, inflate pump on until target, valve trail
-    AIR_HOLD,       // valves closed, pumps off
-    AIR_DEFLATE,    // head lifted: waits for its turn, valve lead, deflate pump on for its total time, valve trail
+    AIR_INIT,       
+    AIR_INFLATE,    
+    AIR_HOLD,       
+    AIR_DEFLATE,    
     AIR_ABORT,      // like DEFLATE, after an INFLATE timeout or a sensor fault
     AIR_STABILIZE   // valves closed for STABILIZE_MS so the reading settles, then INIT
 } AirState;
@@ -113,9 +85,9 @@ typedef struct {
     float pressure_kpa;
     AirState state;
     uint8_t fault;
-    uint8_t level;          // 0 .. AIR_MAX_LEVEL
+    uint8_t level;          
     uint32_t inflate_total_ms;  // total inflate valve time of all levels; the deflation lasts this long
-} AirStatus;
+} AirStatus; // status for each channel
 
 void AirSensor_Init(void);
 void AirControl_Init(void);              // non-blocking: starts the startup sequence
@@ -128,5 +100,15 @@ bool AirControl_DeflatingAll(void);      // true from a head lift until every ch
 bool AirControl_SetInflateStep(float kpa); // step for the next INFLATEs; false if not 0 < kpa < STEP_MAX_RISE_KPA
 float AirControl_GetInflateStep(void);
 
+// returns the raw values using clock and data line (clocking 25 bits)
+// raw -> pressure: (raw - HX710_ATM_RAW_x) / HX710_COUNTS_PER_PA_x  [Pa]
+bool AirSensor_ReadRaw(uint32_t ch, int32_t *raw);
 
-#endif
+// Solenoid valves: one inflate and one deflate valve per channel (GPIO, active high).
+void AirValve_OpenInflate(uint32_t ch);    // inflate valve open, deflate valve closed
+void AirValve_OpenDeflate(uint32_t ch);    // deflate valve open, inflate valve closed
+void AirValve_CloseBoth(uint32_t ch);      // both valves of the channel closed
+
+// Pumps: MOSFET outputs, active high 
+void AirPump_SetInflate(bool on);
+void AirPump_SetDeflate(bool on);

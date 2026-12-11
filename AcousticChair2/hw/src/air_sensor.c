@@ -114,18 +114,18 @@ static uint32_t deflate_limit(uint32_t ms) { // a deflate time, capped at DEFLAT
     return ms < DEFLATE_MAX_MS ? ms : DEFLATE_MAX_MS;
 }
 
-static void close_both(uint32_t i) { // close both valve for one channel, set valve ctrl gpio low
+void AirValve_CloseBoth(uint32_t i) { // close both valves of one channel (valve ctrl gpio low)
     HAL_GPIO_WritePin(pins[i].ip, pins[i].in, GPIO_PIN_RESET);
     HAL_GPIO_WritePin(pins[i].ep, pins[i].ex, GPIO_PIN_RESET);
 }
 
-static void open_inflate(uint32_t i) { // only the inflate valve open
-    close_both(i);
+void AirValve_OpenInflate(uint32_t i) { // only the inflate valve open
+    AirValve_CloseBoth(i);
     HAL_GPIO_WritePin(pins[i].ip, pins[i].in, GPIO_PIN_SET);
 }
 
-static void open_deflate(uint32_t i) { // only the deflate valve open
-    close_both(i);
+void AirValve_OpenDeflate(uint32_t i) { // only the deflate valve open
+    AirValve_CloseBoth(i);
     HAL_GPIO_WritePin(pins[i].ep, pins[i].ex, GPIO_PIN_SET);
 }
 
@@ -139,7 +139,7 @@ static void set_phase(uint32_t i, Phase phase, uint32_t now) {
 
 static void set_init(uint32_t i, uint32_t now) { // AIR_INIT: valves closed, level 0
     Channel *s = &channels[i];
-    close_both(i);
+    AirValve_CloseBoth(i);
     s->status.state = AIR_INIT;
     s->since = now;
     set_phase(i, PH_NONE, now);
@@ -150,21 +150,21 @@ static void set_init(uint32_t i, uint32_t now) { // AIR_INIT: valves closed, lev
 }
 
 static void set_inflate(uint32_t i, uint32_t now) { // AIR_INFLATE: valve open first, pump after VALVE_LEAD_MS
-    open_inflate(i);
+    AirValve_OpenInflate(i);
     channels[i].status.state = AIR_INFLATE;
     channels[i].since = now;
     set_phase(i, PH_LEAD, now);
 }
 
 static void set_hold(uint32_t i, uint32_t now) { // AIR_HOLD: valves closed, pump off
-    close_both(i);
+    AirValve_CloseBoth(i);
     channels[i].status.state = AIR_HOLD;
     channels[i].since = now;
     set_phase(i, PH_NONE, now);
 }
 
 static void set_stabilize(uint32_t i, uint32_t now, uint32_t ms) { // AIR_STABILIZE for ms, valves closed
-    close_both(i);
+    AirValve_CloseBoth(i);
     channels[i].status.state = AIR_STABILIZE;
     channels[i].since = now;
     channels[i].stabilize_ms = ms;
@@ -180,7 +180,7 @@ static void start_deflate(uint32_t i, uint32_t now, AirState state, const char *
     if (s->status.state == AIR_INFLATE && s->phase == PH_VALVE) {
         s->status.inflate_total_ms += now - s->phase_since;
     }
-    close_both(i);
+    AirValve_CloseBoth(i);
     s->status.state = state;
     s->since = now;
     s->abort_why = why;
@@ -292,7 +292,7 @@ static void startup_update(uint32_t now) {
     switch (startup_step) {
     case STARTUP_INFLATE_LEAD:      // inflate pump started by AirControl_Init()
         if (elapsed < STARTUP_PUMP_LEAD_MS) return;
-        for (uint32_t i = 0; i < AIR_CHANNELS; i++) open_inflate(i);
+        for (uint32_t i = 0; i < AIR_CHANNELS; i++) AirValve_OpenInflate(i);
         startup_step = STARTUP_INFLATE;     // pump running: valves open
         break;
 
@@ -308,7 +308,7 @@ static void startup_update(uint32_t now) {
 
     case STARTUP_INFLATE_TRAIL:
         if (elapsed < VALVE_TRAIL_MS) return;
-        for (uint32_t i = 0; i < AIR_CHANNELS; i++) close_both(i);
+        for (uint32_t i = 0; i < AIR_CHANNELS; i++) AirValve_CloseBoth(i);
         startup_step = STARTUP_WAIT_USER;
         break;
 
@@ -319,7 +319,7 @@ static void startup_update(uint32_t now) {
 
     case STARTUP_DEFLATE_LEAD:
         if (elapsed < STARTUP_PUMP_LEAD_MS) return;
-        for (uint32_t i = 0; i < AIR_CHANNELS; i++) open_deflate(i);
+        for (uint32_t i = 0; i < AIR_CHANNELS; i++) AirValve_OpenDeflate(i);
         startup_step = STARTUP_DEFLATE;     // pump running: valves open
         break;
 
@@ -342,6 +342,14 @@ static void startup_update(uint32_t now) {
 
 /* Pump outputs: startup pump lead + valves open (STARTUP_*_LEAD, STARTUP_INFLATE / _DEFLATE),
    or a channel in PH_VALVE (its valve is open). */
+void AirPump_SetInflate(bool on) { // inflate pump MOSFET (PB6), active high
+    HAL_GPIO_WritePin(INFLATE_PUMP_GPIO_Port, INFLATE_PUMP_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+void AirPump_SetDeflate(bool on) { // deflate pump MOSFET (PA15), active high
+    HAL_GPIO_WritePin(DEFLATE_PUMP_GPIO_Port, DEFLATE_PUMP_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
 static void update_pumps(void) {
     bool in = startup_step == STARTUP_INFLATE_LEAD || startup_step == STARTUP_INFLATE;
     bool out = startup_step == STARTUP_DEFLATE_LEAD || startup_step == STARTUP_DEFLATE;
@@ -353,8 +361,8 @@ static void update_pumps(void) {
         else if (st == AIR_DEFLATE || st == AIR_ABORT) out = true;
     }
 
-    HAL_GPIO_WritePin(INFLATE_PUMP_GPIO_Port, INFLATE_PUMP_Pin, in ? GPIO_PIN_SET : GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(DEFLATE_PUMP_GPIO_Port, DEFLATE_PUMP_Pin, out ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    AirPump_SetInflate(in);
+    AirPump_SetDeflate(out);
 }
 
 /************************** inflation: levels and queue *************************/
@@ -479,7 +487,7 @@ static void deflate_update(uint32_t now) {
     }
 
     if (active < 0 && next >= 0) {
-        open_deflate((uint32_t)next);           // its turn: valve first, pump after VALVE_LEAD_MS
+        AirValve_OpenDeflate((uint32_t)next);           // its turn: valve first, pump after VALVE_LEAD_MS
         set_phase((uint32_t)next, PH_LEAD, now);
     }
 }
@@ -487,7 +495,7 @@ static void deflate_update(uint32_t now) {
 /********************************* HX710 reading ********************************/
 
 // return true if the 24-bit data in ith HX710 is ready and read that data
-static bool read_ready(uint32_t i, int32_t *raw) {
+bool AirSensor_ReadRaw(uint32_t i, int32_t *raw) {
     const Pins *p = &pins[i];
     if (HAL_GPIO_ReadPin(p->dp, p->d) != GPIO_PIN_RESET) return false; // data is not ready if it is HIGH
 
@@ -563,7 +571,7 @@ void AirSensor_Init(void) {
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;            // enable cycle counter (increment 1 for each CPU clock cycle)
 
     for(uint32_t i = 0; i < AIR_CHANNELS; i++) {
-        close_both(i);
+        AirValve_CloseBoth(i);
         HAL_GPIO_WritePin(pins[i].cp, pins[i].c, GPIO_PIN_RESET);
     }
 
@@ -664,7 +672,7 @@ void AirControl_Update(void) {
     for (uint32_t i = 0; i < AIR_CHANNELS; i++) {
         Channel *s = &channels[i];
         int32_t raw;
-        if (!read_ready(i, &raw)) continue;
+        if (!AirSensor_ReadRaw(i, &raw)) continue;
 
         now = HAL_GetTick();
         s->last_read = now;
@@ -700,7 +708,7 @@ void AirControl_Update(void) {
                 s->startup_ref_ok = true;
             } else if (startup_step == STARTUP_INFLATE &&
                        raw - s->startup_ref_raw > kpa_to_raw(i, INITIAL_MAX_RISE_KPA)) {
-                close_both(i);
+                AirValve_CloseBoth(i);
             }
             continue;
         }
