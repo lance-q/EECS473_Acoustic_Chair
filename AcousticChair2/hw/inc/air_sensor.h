@@ -29,8 +29,8 @@
    inflate last goes first. A channel at AIR_MAX_LEVEL, or no longer snoring, stays in HOLD.
    ----------------------------------------------------------------------------------- */
 #define AIR_MAX_LEVEL 3U                // highest level of a channel
-#define INFLATE_STEP_KPA 0.2f           // pressure added per level (run time: AirControl_SetInflateStep())
-#define STEP_MAX_RISE_KPA 0.6f         // safety: one INFLATE stops once raw is this far above its start
+#define INFLATE_STEP_KPA 0.25f           // pressure added per level (run time: AirControl_SetInflateStep())
+#define STEP_MAX_RISE_KPA 0.65f         // safety: one INFLATE stops once raw is this far above its start
 #define TOTAL_MAX_RISE_KPA 2.0f         // safety: no target above the reading at the start of level 1 + this
 #define HOLD_STEP_MS 10000U             // a channel stays in HOLD at least this long before its next level
 #define INFLATE_TIMEOUT_MS 20000U       // safety: one INFLATE never pumps longer than this (-> ABORT)
@@ -89,7 +89,7 @@
 #define AIR_STARTUP_ENABLE 1
 #define INITIAL_VALVE_INFLATE_DURATION 15000U    // 1. all inflate valves open, inflate pump on, this long (pump lead before, valve trail after)
 #define INITIAL_USER_WAIT_DURATION 5000U       // 2. all valves closed, pumps off, while the user lies down
-#define INITIAL_VALVE_DEFLATE_DURATION  2000U    // 3. all deflate valves open, deflate pump on, this long (pump lead before, valve trail after)
+#define INITIAL_VALVE_DEFLATE_DURATION  1000U    // 3. all deflate valves open, deflate pump on, this long (pump lead before, valve trail after)
 #define INITIAL_STABILIZE_DURATION 2000U        // 4. all channels in STABILIZE (valves closed) this long, then INIT
 #define INITIAL_MAX_RISE_KPA 1.4f               // a channel stops its startup inflation early once raw is
                                                 // this far above its first reading of the startup

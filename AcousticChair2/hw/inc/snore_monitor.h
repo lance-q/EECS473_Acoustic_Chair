@@ -4,7 +4,7 @@
 #include "main.h"
 #include <stdbool.h>
 
-#define SNORE_THRESHOLD 0.80f
+#define SNORE_THRESHOLD 0.75f
 
 /* Turning a side on: within the last SNORE_CONFIRM_WINDOW_S one-second decisions there
    must be at least SNORE_CONFIRM_SEGMENTS separate snore segments for that side
