@@ -38,6 +38,6 @@ void FSR_CaptureAndSend(UART_HandleTypeDef *uart, uint32_t seq); // Process the 
 #define FSR_L_ADC_CHANNEL ADC_CHANNEL_12    
 #define FSR_R_ADC_CHANNEL ADC_CHANNEL_16    
 
-
+#endif
 
 
